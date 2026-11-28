@@ -700,7 +700,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v109.20261128.1';
+const APP_BUILD='v110.20261128.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -3303,6 +3303,7 @@ $('gestionText').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key
 // Cargas
 // V109: confirmación visible, sin lecturas ni escrituras adicionales.
 function notifyBaseLoad(type,ok,rows,resultId,clearId,originalValue){
+  if(importInProgress){pendingImportNotice=[type,ok,rows,resultId,clearId,originalValue];return;}
   const labels={normal:'Oriflame',servi:'Servientrega',tc:'TCIII · Total Control'};
   const label=labels[type], result=$(resultId), field=$(clearId);
   let cleared=false;
@@ -3423,13 +3424,30 @@ function orderWritable(o){return !!o&&!o._deleted&&o._active!==false&&!isMonthEx
 function purgeClosedLocal(){for(const [g,o] of Object.entries(db.orders)){if(isMonthExplicitlyClosed(monthKey(o.fechaGuia))){delete db.orders[g];delete cloudFP.orders[g];for(const k of ['tc','servi','guidePhones']){delete db.sources[k][g];delete cloudFP[k][g]}}}localCache()}
 function acceptClosureDoc(doc){const d=stripWriteGuard(doc.data()||{}),m=d.month||doc.id;if(d.agg&&!d._deleted){db.snapshots[m]=d;cloudFP.snapshots[m]=stableJSON(mapPayload('snapshots',m,d))}}
 function startClosureListener(){if(closureUnsub)return;closureUnsub=fsDB.collection(FB.snapshots).onSnapshot(snap=>{if(snap.metadata.fromCache)return;snap.forEach(acceptClosureDoc);closuresReady=true;auxLoaded.snapshots=true;purgeClosedLocal();scheduleCloudRender()},err=>{closuresReady=false;console.error(err);setCloudStatus('Firebase: cierres no verificados','error')})}
-let importInProgress=false;
+let importInProgress=false,pendingImportNotice=null;
 async function withImportLease(job){
- if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso');return}
+ if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso en esta pestaña');return}
  if(!firebaseReady||!fsDB){toast('Firebase no conectado');return}
- importInProgress=true;setCloudStatus('Firebase: autorizando carga…','saving');const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false;
- try{await fsDB.runTransaction(async tx=>{const d=await tx.get(ref),v=d.exists?stripWriteGuard(d.data()):{};if(v.token&&Number(v.until)>Date.now())throw Error('Otro equipo está procesando una base. Intenta cuando finalice.');tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+30*60000}),{merge:false})});acquired=true;return await job();}
- catch(e){toast(e.message||'Carga no confirmada');console.error(e)}finally{if(acquired)try{await fsDB.runTransaction(async tx=>{const d=await tx.get(ref);if(d.exists&&d.data().token===token)tx.set(ref,guardedData({token:'',until:0,client:CLIENT_ID}),{merge:false})})}catch(e){console.warn('Liberación de carga',e)}importInProgress=false;}
+ importInProgress=true;pendingImportNotice=null;setCloudStatus('Firebase: autorizando carga…','saving');
+ const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false,releaseError=null;
+ try{
+  await fsDB.runTransaction(async tx=>{const d=await tx.get(ref),v=d.exists?stripWriteGuard(d.data()):{};
+   if(v.token&&Number(v.until)>Date.now())throw Error('Bloqueo de carga activo. '+(v.client===CLIENT_ID?'Corresponde a esta sesión. ':'Puede corresponder a otra sesión o a una carga anterior. ')+'Vence a las '+new Date(Number(v.until)).toLocaleTimeString('es-EC')+'. Si nadie está cargando, un administrador puede liberar el bloqueo.');
+   tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+30*60000}),{merge:false});});
+  acquired=true;return await job();
+ }catch(e){console.error(e);alert(e.message||'Carga no confirmada');}
+ finally{
+  if(acquired){
+   for(let attempt=0;attempt<3;attempt++){
+    try{await fsDB.runTransaction(async tx=>{const d=await tx.get(ref);if(d.exists&&d.data().token===token)tx.set(ref,guardedData({token:'',until:0,client:CLIENT_ID}),{merge:false})});releaseError=null;break;}
+    catch(e){releaseError=e;console.warn('Liberación de carga',e);if(attempt<2)await new Promise(r=>setTimeout(r,500*(attempt+1)));}
+   }
+  }
+  importInProgress=false;
+  const notice=pendingImportNotice;pendingImportNotice=null;
+  if(notice){if(releaseError){const result=$(notice[3]);if(result)result.append(document.createTextNode(' · Advertencia: no se pudo liberar el bloqueo de carga. No inicies otra carga hasta liberarlo.'));}notifyBaseLoad(...notice);}
+  else if(releaseError)alert('No se pudo liberar el bloqueo de carga. No inicies otra carga hasta liberarlo.');
+ }
 }
 async function requireImportReady(){if(!firebaseReady||!fsDB)throw Error('Firebase no conectado');if(!closuresReady){const snap=await fsDB.collection(FB.snapshots).get({source:'server'});snap.forEach(acceptClosureDoc);closuresReady=true;purgeClosedLocal()}if(closingBusy)throw Error('Cierre en curso');}
 async function prepareOriflameImport(rows,onProgress=()=>{}){
