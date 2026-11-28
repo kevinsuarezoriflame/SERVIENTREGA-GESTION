@@ -233,7 +233,7 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
     <button data-page="pegar"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg></span><span class="nav-label">Pegar bases</span></button>
     <button data-page="config"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></svg></span><span class="nav-label">Configuración</span></button>
   </div>
-  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v106</span></div>
+  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v107</span></div>
 </aside>
 
 <main class="main">
@@ -700,7 +700,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v106.20261128.1';
+const APP_BUILD='v107.20261128.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -1087,7 +1087,8 @@ function shouldApplyStreamOrder(d,guia=''){
   if(isMonthExplicitlyClosed(month))return false;
   if(guia&&db.orders[guia])return Number(d._syncAt||0)>=Number(db.orders[guia]._syncAt||0);
   if(month&&loadedOrderMonths.has(month))return true;
-  return month&&currentVisibleMonths().has(month);
+  // Discover new open months without treating their partial cache as a full seed.
+  return !!month;
 }
 function readOrdersWatermark(){
   if(ordersWatermark>0)return ordersWatermark;
@@ -1174,7 +1175,7 @@ async function publishLiveOrderEvents(orderGuides=[],deleteOrderGuides=[],kind='
     for(const ev of items.slice(i,i+350))batch.set(liveEventsRef().doc(safeDocId(ev.guide)),guardedData(ev),{merge:false});
     await firebaseTimeout(batch.commit(),45000,'Eventos en vivo');
   }
-  if(maxAt)writeLiveEventWatermark(maxAt);
+  // Receive cursor is advanced only by receiver.
 }
 async function publishBulkPackage(kind,orderGuides=[],deleteOrderGuides=[]){
   if(!firebaseReady||!fsDB)return;
@@ -1198,7 +1199,7 @@ async function publishBulkPackage(kind,orderGuides=[],deleteOrderGuides=[]){
     await firebaseTimeout(batch.commit(),45000,'Paquetes de sincronización');
   }
   await firebaseTimeout(manifestRef.set(guardedData({batchId,kind,packetCount:packets.length,count:items.length,at,maxSyncAt,client:CLIENT_ID,build:APP_BUILD}),{merge:false}),15000,'Manifiesto de sincronización');
-  writeBulkManifestWatermark(at);if(maxSyncAt)writeOrdersWatermark(maxSyncAt);
+  // Receive cursor is advanced only by receiver.
 }
 async function publishFallbackSyncSignal(kind,orderGuides=[],deleteOrderGuides=[]){
   const guides=[...new Set([...(orderGuides||[]).map(String),...(deleteOrderGuides||[]).map(String)].filter(Boolean))];
@@ -1235,17 +1236,18 @@ async function publishOrderDistribution(kind,orderGuides=[],deleteOrderGuides=[]
 }
 async function applyBulkManifest(manifest){
   if(!manifest||!manifest.batchId)return;
-  const at=Number(manifest.at||0);if(at&&at<=readBulkManifestWatermark())return;
-  if(manifest.client===CLIENT_ID){writeBulkManifestWatermark(at);return}
+  const at=Number(manifest.at||0);if(receivedManifestIds.has(manifest.batchId))return;
+  if(manifest.client===CLIENT_ID){receivedManifestIds.add(manifest.batchId);return}
   try{
     setCloudStatus(`Firebase: recibiendo ${Number(manifest.count||0)} cambios...`,'saving');
     const snap=await firebaseTimeout(bulkManifestsRef().doc(manifest.batchId).collection('packets').orderBy('index').get({source:'server'}),30000,'Paquetes remotos');
+    if(snap.size!==Number(manifest.packetCount))throw new Error("Paquete incompleto");
     let changed=false,applied=0;
     for(const doc of snap.docs){
       const packet=stripWriteGuard(doc.data()||{});
       for(const item of packet.items||[]){
         const guia=String(item.guide||'');if(!guia)continue;
-        if(item.deleted){if(db.orders[guia]){delete db.orders[guia];delete cloudFP.orders[guia];changed=true;applied++}continue}
+        if(item.deleted){if(Number(db.orders[guia]?._syncAt||0)>at)continue;if(db.orders[guia]){delete db.orders[guia];delete cloudFP.orders[guia];changed=true;applied++}continue}
         const d=stripWriteGuard(item.payload||{});if(!shouldApplyStreamOrder(d,guia))continue;
         const prevFP=cloudFP.orders[guia]||'',nextFP=stableJSON(mapPayload('orders',guia,d));
         db.orders[guia]=d;cloudFP.orders[guia]=nextFP;
@@ -1254,22 +1256,25 @@ async function applyBulkManifest(manifest){
       }
     }
     if(Number(manifest.maxSyncAt||0)>0)writeOrdersWatermark(Number(manifest.maxSyncAt));
-    writeBulkManifestWatermark(at);localCache();
+    failedManifests.delete(manifest.batchId);receivedManifestIds.add(manifest.batchId);writeBulkManifestWatermark(at);localCache();
     if(changed){scheduleCloudRender();toast(`${applied} cambios recibidos`)}
     setCloudStatus(`Firebase: ${applied} cambios recibidos · ${liveTime()}`);
-  }catch(err){console.error('Bulk package apply',err);setCloudStatus('Firebase: error al recibir paquete','error')}
+  }catch(err){failedManifests.set(manifest.batchId,manifest);console.error('Bulk package apply',err);setCloudStatus('Firebase: error al recibir paquete · reintentando','error');retryOrderStreams()}
 }
 function startLiveEventListener(){
   if(liveEventUnsub)try{liveEventUnsub()}catch(e){};
-  const base=readLiveEventWatermark();
+  const base=Math.max(0,readLiveEventWatermark()-DELTA_SAFETY_MS);
+  let firstServer=true;
   liveEventUnsub=liveEventsRef().where('at','>',base).orderBy('at').onSnapshot({includeMetadataChanges:true},snap=>{
     if(snap.metadata.fromCache)return;
     const currentWm=readLiveEventWatermark();let maxAt=currentWm,changed=false;
-    for(const doc of snap.docs){
-      const ev=stripWriteGuard(doc.data()||{}),at=Number(ev.at||0);if(at<=currentWm)continue;if(at>maxAt)maxAt=at;
+    const changes=firstServer?snap.docs.map(doc=>({type:'added',doc})):snap.docChanges();firstServer=false;
+    for(const change of changes){
+      if(change.type==='removed')continue;const doc=change.doc;
+      const ev=stripWriteGuard(doc.data()||{}),at=Number(ev.at||0);const version=JSON.stringify([at,ev.client,ev.deleted,ev.payload]);if(receivedEventVersions.get(doc.id)===version)continue;receivedEventVersions.set(doc.id,version);if(at>maxAt)maxAt=at;
       if(ev.client===CLIENT_ID)continue;
       const guia=String(ev.guide||'');if(!guia)continue;
-      if(ev.deleted){if(db.orders[guia]){delete db.orders[guia];delete cloudFP.orders[guia];changed=true}continue}
+      if(ev.deleted){if(Number(db.orders[guia]?._syncAt||0)>at)continue;if(db.orders[guia]){delete db.orders[guia];delete cloudFP.orders[guia];changed=true}continue}
       const d=stripWriteGuard(ev.payload||{});if(!shouldApplyStreamOrder(d,guia))continue;
       const prevFP=cloudFP.orders[guia]||'',nextFP=stableJSON(mapPayload('orders',guia,d));
       db.orders[guia]=d;cloudFP.orders[guia]=nextFP;
@@ -1278,16 +1283,31 @@ function startLiveEventListener(){
     }
     if(maxAt>currentWm)writeLiveEventWatermark(maxAt);if(changed){localCache();scheduleCloudRender()}
     finishOrdersServerReady();
-  },err=>{console.error('Live event listener',err);setCloudStatus('Firebase: '+firebaseErrorText(err),'error');setOrdersSourceState('error','Sin conexión a Firebase')});
+  },err=>{console.error('Live event listener',err);retryOrderStreams();setCloudStatus('Firebase: '+firebaseErrorText(err),'error');setOrdersSourceState('error','Sin conexión a Firebase')});
 }
 function startBulkManifestListener(){
   if(bulkManifestUnsub)try{bulkManifestUnsub()}catch(e){};
-  const base=readBulkManifestWatermark();
+  const base=Math.max(0,readBulkManifestWatermark()-DELTA_SAFETY_MS);
+  let firstServer=true;
   bulkManifestUnsub=bulkManifestsRef().where('at','>',base).orderBy('at').onSnapshot({includeMetadataChanges:true},snap=>{
     if(snap.metadata.fromCache)return;
-    for(const doc of snap.docs){const manifest=stripWriteGuard(doc.data()||{});bulkApplyQueue=bulkApplyQueue.then(()=>applyBulkManifest(manifest)).catch(err=>console.error('Bulk queue',err))}
+    const changes=firstServer?snap.docs.map(doc=>({type:'added',doc})):snap.docChanges();firstServer=false;
+    for(const change of changes){if(change.type==='removed')continue;const manifest=stripWriteGuard(change.doc.data()||{});bulkApplyQueue=bulkApplyQueue.then(()=>applyBulkManifest(manifest)).catch(err=>console.error('Bulk queue',err))}
     finishOrdersServerReady();
-  },err=>{console.error('Bulk manifest listener',err);setCloudStatus('Firebase: '+firebaseErrorText(err),'error');setOrdersSourceState('error','Sin conexión a Firebase')});
+  },err=>{console.error('Bulk manifest listener',err);retryOrderStreams();setCloudStatus('Firebase: '+firebaseErrorText(err),'error');setOrdersSourceState('error','Sin conexión a Firebase')});
+}
+let streamRetryTimer=null,streamRetryDelay=2000;
+const receivedManifestIds=new Set(), receivedEventVersions=new Map(), failedManifests=new Map();
+function stopOrdersListener(){
+  for(const unsub of [ordersUnsub,liveEventUnsub,bulkManifestUnsub])if(typeof unsub==='function')try{unsub()}catch(e){}
+  ordersUnsub=liveEventUnsub=bulkManifestUnsub=null;
+  clearTimeout(streamRetryTimer);streamRetryTimer=null;
+}
+function retryOrderStreams(){
+  if(streamRetryTimer||staleBuildLocked||!firebaseReady)return;
+  streamRetryTimer=setTimeout(()=>{streamRetryTimer=null;if(staleBuildLocked||!firebaseReady)return;
+    startRealtimeStreams();for(const manifest of failedManifests.values())bulkApplyQueue=bulkApplyQueue.then(()=>applyBulkManifest(manifest));
+  },streamRetryDelay);streamRetryDelay=Math.min(streamRetryDelay*2,60000);
 }
 function startRealtimeStreams(){
   ordersListenerMode='streams';startLiveEventListener();startBulkManifestListener();
@@ -3683,7 +3703,7 @@ checkPublishedBuild();
 setInterval(checkPublishedBuild,300000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkPublishedBuild()});
 renderAll();
-window.addEventListener('online',()=>{if(staleBuildLocked)return;setCloudStatus('Firebase: reconectando...','saving');try{fsDB?.enableNetwork?.()}catch(e){};if(!fsDB)initFirebase()});
+window.addEventListener('online',()=>{if(staleBuildLocked)return;setCloudStatus('Firebase: reconectando...','saving');try{fsDB?.enableNetwork?.()}catch(e){};if(!fsDB)initFirebase();else if(firebaseReady)retryOrderStreams()});
 window.addEventListener('offline',()=>{firebaseServerLive=false;setCloudStatus('Firebase: sin internet','error')});
 initFirebase();
 </script>
