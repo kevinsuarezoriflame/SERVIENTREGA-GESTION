@@ -700,7 +700,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v110.20261128.1';
+const APP_BUILD='v111.20261128.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -2668,11 +2668,24 @@ function tcCourierValue(r){return N(getObjValue(r,['COURIER','COURIER_NAME','NOM
 function tcRowsForServientrega(rows){
   return (rows||[]).filter(r=>{const courier=tcCourierValue(r);return !courier||courier.includes('SERVIENTREGA')});
 }
-async function prepareTcOrdersFromFirebase(rows){await requireImportReady();const rr=tcRowsForServientrega(rows);return {rows:rr,loaded:0,requested:0,omitted:rows.length-rr.length}}
+// V111: recuperar exclusivamente las guías TCIII ausentes de la memoria local.
+async function prepareTcOrdersFromFirebase(rows){
+ await requireImportReady();const rr=tcRowsForServientrega(rows);
+ const guides=[...new Set(rr.map(r=>String(getObjValue(r,['WAYBILL_NUMBER','GUIA','NO GUIA','NO_GUIA'])).trim()).filter(Boolean))];
+ const missing=guides.filter(g=>!db.orders[g]);
+ showResult('resTc',`Verificando ${missing.length} guías TCIII fuera de la memoria local…`);
+ const remote=await getCloudDocsByKeys(FB.orders,missing,'guia',true);
+ let loaded=0;
+ for(const [g,d] of Object.entries(remote)){
+  if(!orderWritable(d)||db.orders[g])continue;
+  db.orders[g]=d;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,d));loaded++;
+ }
+ return {rows:rr,loaded,requested:missing.length,omitted:rows.length-rr.length};
+}
 
 function processTcRows(rows){
- let unchanged=0,masterAdded=0,masterUpdated=0,nonServi=0,recovered=0;const touched=new Set(),changed=new Set();
- for(const r of rows){const guia=String(getObjValue(r,['WAYBILL_NUMBER','GUIA','NO GUIA','NO_GUIA'])).trim(),o=db.orders[guia];if(!o||!orderWritable(o))continue;
+ let unchanged=0,masterAdded=0,masterUpdated=0,nonServi=0,recovered=0;const touched=new Set(),changed=new Set(),matched=new Set(),notFound=new Set(),excluded=new Set();
+ for(const r of rows){const guia=String(getObjValue(r,['WAYBILL_NUMBER','GUIA','NO GUIA','NO_GUIA'])).trim(),o=db.orders[guia];if(!guia)continue;if(!o){notFound.add(guia);continue}if(!orderWritable(o)){excluded.add(guia);continue}matched.add(guia);
  const before={...o};const val=(a)=>String(getObjValue(r,a)||'').trim();
  const socio=val(['SOCIO','CODIGO11','CODIGO SOCIO','CODIGO_SOCIO','COD SOCIO']),nombre=val(['NOMBRE_SOCIO','NOMBRE SOCIO','NOMBRE12','SOCIO_NOMBRE','NOMBRE DEL SOCIO']),phone=cleanPhone(val(['TELEFONO_SOCIO','CELULAR13','CELULAR SOCIO','CELULAR','TELEFONO'])),ref=val(['REFERENCIAS','REFERENCIA23','REFERENCIA']),agencia=val(['SERVICE_CENTRE_NAME','SERVICE CENTRE NAME','NOMBRE CENTRO','NOMBRE_CENTRO','NOMBRE OFICINA','NOMBRE_OFICINA','OFICINA','AGENCIA','PUNTO RETIRO','PUNTO_RETIRO']);
  const fill=(k,v)=>{if(!String(o[k]??'').trim()&&v&&!o._editedFields?.[k])o[k]=v};
@@ -2680,7 +2693,7 @@ function processTcRows(rows){
  if(sameOrder(before,o)){unchanged++;if(!cloudFP.orders[guia]||stableJSON(mapPayload('orders',guia,o))!==cloudFP.orders[guia])changed.add(guia);if(o.socio&&o.celular&&db.contacts[o.socio]?.phone===o.celular&&cloudFP.contacts[o.socio]!==stableJSON(mapPayload('contacts',o.socio,db.contacts[o.socio])))touched.add(o.socio);continue}
  if(!before.celular&&o.celular){recovered++;if(o.socio&&phone===o.celular&&(!socio||socio===o.socio)){const had=db.contacts[o.socio]?.phone;if(registerContact(o.socio,phone)){touched.add(o.socio);if(had)masterUpdated++;else masterAdded++}}}
  o._syncClient=CLIENT_ID;o._syncAt=Date.now();changed.add(guia);
- }localCache();return{guideMatches:changed.size,unchanged,masterAdded,masterUpdated,recovered,serviRows:rows.length,nonServi,stored:0,changedGuides:[...changed],sourceGuides:[],contactSocios:[...touched],guidePhoneGuides:[]};
+ }localCache();return{guideMatches:changed.size,matched:matched.size,notFound:notFound.size,excluded:excluded.size,unchanged,masterAdded,masterUpdated,recovered,serviRows:rows.length,nonServi,stored:0,changedGuides:[...changed],sourceGuides:[],contactSocios:[...touched],guidePhoneGuides:[]};
 }
 
 function socioDataForGuide(o){if(!o)return{socio:'',nombre:'',celular:'',referencia:'',fuente:''};const socio=String(o.socio||o.tcSocio||'');return{socio,nombre:String(o.nombreSocio||o.tcNombreSocio||''),celular:cleanPhone(o.celular||(!o._editedFields?.celular?(o.tcCelular||db.contacts[socio]?.phone):'')),referencia:String(o.referencia||o.tcReferencia||''),fuente:'Pedido'}}
@@ -3372,7 +3385,7 @@ $('processServi').addEventListener('click',()=>withImportLease(async()=>{
   }catch(e){notifyBaseFailure('servi','resServi',e)}finally{btn.disabled=false;setTimeout(()=>{btn.textContent='Actualizar status'},250)}
 }));
 $('processTc').addEventListener('click',()=>withImportLease(async()=>{
-  const originalValue=$('txtTc').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías modificadas: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);notifyBaseLoad('tc',ok,rows.length,'resTc','txtTc',originalValue)}catch(e){notifyBaseFailure('tc','resTc',e)}finally{btn.disabled=false;btn.textContent=oldText}}));
+  const originalValue=$('txtTc').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías encontradas: <b>${r.matched}</b> · Sin coincidencia activa: <b>${r.notFound}</b> · Excluidas por cierre/inactividad local: <b>${r.excluded}</b> · Guías a sincronizar: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);notifyBaseLoad('tc',ok,rows.length,'resTc','txtTc',originalValue)}catch(e){notifyBaseFailure('tc','resTc',e)}finally{btn.disabled=false;btn.textContent=oldText}}));
 async function processFile(inputId,type,resultId){return withImportLease(()=>processFileCore(inputId,type,resultId))}
 async function processFileCore(inputId,type,resultId){
   try{
@@ -3397,7 +3410,7 @@ async function processFileCore(inputId,type,resultId){
       if(ok)clearServiPending(orderTargets,sourceTargets);
     }
     if(type==='tc'){const prep=await prepareTcOrdersFromFirebase(rows);r=processTcRows(prep.rows);r.cloudRecovered=prep.loaded;r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>showResult(resultId,p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`)})}
-    showResult(resultId,type==='normal'?`Nuevos: <b>${r.created}</b> · Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Otros couriers omitidos: <b>${r.nonServi}</b> · Sin responsable: <b>${r.unassigned}</b> · Sin canal: <b>${r.missingChannel}</b>${hydrated.length?` · Cruces auxiliares: <b>${hydrated.length}</b>`:''} · Fechas corregidas: <b>${r.dateCorrected||0}</b> · Fecha detectada: <b>${r.dateMode==='DMY'?'DD/MM':r.dateMode==='MDY'?'MM/DD':'AUTO'}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:type==='servi'?`Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Entregados nuevos: <b>${r.deliveredNow}</b> · Protegidos completos: <b>${r.locked}</b> · Guías no reconocidas: <b>${r.notFound}</b> · Fechas inválidas rechazadas: <b>${r.invalidDate||0}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:`Actualización global · Guías modificadas: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${r.cloudRecovered?` · Guías recuperadas de Firebase: <b>${r.cloudRecovered}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`)
+    showResult(resultId,type==='normal'?`Nuevos: <b>${r.created}</b> · Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Otros couriers omitidos: <b>${r.nonServi}</b> · Sin responsable: <b>${r.unassigned}</b> · Sin canal: <b>${r.missingChannel}</b>${hydrated.length?` · Cruces auxiliares: <b>${hydrated.length}</b>`:''} · Fechas corregidas: <b>${r.dateCorrected||0}</b> · Fecha detectada: <b>${r.dateMode==='DMY'?'DD/MM':r.dateMode==='MDY'?'MM/DD':'AUTO'}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:type==='servi'?`Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Entregados nuevos: <b>${r.deliveredNow}</b> · Protegidos completos: <b>${r.locked}</b> · Guías no reconocidas: <b>${r.notFound}</b> · Fechas inválidas rechazadas: <b>${r.invalidDate||0}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:`Actualización global · Guías encontradas: <b>${r.matched}</b> · Sin coincidencia activa: <b>${r.notFound}</b> · Excluidas por cierre/inactividad local: <b>${r.excluded}</b> · Guías a sincronizar: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${r.cloudRecovered?` · Guías recuperadas de Firebase: <b>${r.cloudRecovered}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`)
     notifyBaseLoad(type,ok,rows.length,resultId,inputId,originalValue);
   }catch(e){notifyBaseFailure(type,resultId,e)}
 }
