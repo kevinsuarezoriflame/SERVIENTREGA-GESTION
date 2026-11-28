@@ -233,7 +233,7 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
     <button data-page="pegar"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg></span><span class="nav-label">Pegar bases</span></button>
     <button data-page="config"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></svg></span><span class="nav-label">Configuración</span></button>
   </div>
-  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v105</span></div>
+  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v106</span></div>
 </aside>
 
 <main class="main">
@@ -700,7 +700,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v105.20261127.1';
+const APP_BUILD='v106.20261128.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -1676,7 +1676,7 @@ async function getCloudDoc(collection,key){
   }catch(err){console.warn('Targeted source read',collection,key,err);return null}
 }
 
-async function getCloudDocsByKeys(collection,keys,keyField='guia'){
+async function getCloudDocsByKeys(collection,keys,keyField='guia',strict=false){
   const list=[...new Set((keys||[]).map(String).filter(Boolean))];
   const out={};
   if(!firebaseReady||!fsDB||!list.length)return out;
@@ -1703,13 +1703,11 @@ async function getCloudDocsByKeys(collection,keys,keyField='guia'){
       throw err;
     }
   }
-  for(let i=0;i<list.length;i+=30){
-    try{await fetchChunk(list.slice(i,i+30))}
-    catch(err){
-      // Si la cuota/red falla, paramos el cruce auxiliar. La carga principal de pedidos
-      // ya puede sincronizarse sin depender de estas lecturas.
-      break;
-    }
+  // Tres consultas independientes en paralelo; sin aumentar el número de documentos consultados.
+  for(let i=0;i<list.length;i+=90){
+    const chunks=[];for(let j=i;j<Math.min(i+90,list.length);j+=30)chunks.push(list.slice(j,Math.min(j+30,list.length)));
+    const results=await Promise.allSettled(chunks.map(fetchChunk));
+    const failed=results.find(r=>r.status==='rejected');if(failed){if(strict)throw failed.reason;break;}
   }
   return out;
 }
@@ -2340,10 +2338,11 @@ function validateBaseBeforeProcess(rows,type,resultId){
 function processNormalRows(rows){
   const dateMode=detectOriflameDateMode(rows);
   let created=0,updated=0,unchanged=0,skipped=0,nonServi=0,unassigned=0,missingChannel=0,dateCorrected=0;
-  const changedGuides=[],createdGuides=[],guidePhoneGuides=[];
+  const changedGuides=[],createdGuides=[],guidePhoneGuides=[],seenGuides=new Set();
   for(const r of rows){
     const courier=N(getObjValue(r,['COURIER']));if(courier&&!courier.includes('SERVIENTREGA')){nonServi++;continue}
     const guia=String(getObjValue(r,['NO GUIA','NO_GUIA','GUIA','WAYBILL_NUMBER'])).trim();if(!guia){skipped++;continue}
+    if(seenGuides.has(guia)){skipped++;continue}seenGuides.add(guia);
     const old=db.orders[guia]||{};
     const incomingDate=isoOriflameDate(oriflameRawDate(r),dateMode);if((old.guia&&!orderWritable(old))||isMonthExplicitlyClosed(monthKey(incomingDate))){skipped++;continue}
     const cod=String(getObjValue(r,['COD DISTR.','COD DISTR','COD_DISTR','SERVICE_CENTRE'])||old.codDistr||'').trim();
@@ -2496,8 +2495,9 @@ function mergeImportedOrder(kind,remote,op){
  return {...out,_syncClient:CLIENT_ID,_syncAt:Date.now()};
 }
 async function commitImportOps(kind,ops,onProgress,batchSize){
- let done=0;const committed=[];const size=Math.min(80,batchSize||80);
+ let done=0;const committed=[];const size=Math.min(150,batchSize||150);
  for(let i=0;i<ops.length;i+=size){const chunk=ops.slice(i,i+size);
+  if(onProgress)onProgress({phase:'write',done,total:ops.length});
   const actual=await fsDB.runTransaction(async tx=>{
    const docs=await Promise.all(chunk.map(op=>tx.get(fsDB.collection(op.collection).doc(safeDocId(op.key)))));
    const months=new Set();for(let j=0;j<chunk.length;j++){if(chunk[j].collection!==FB.orders)continue;const d=docs[j].exists?stripWriteGuard(docs[j].data()):chunk[j].data;for(const m of [monthKey(d.fechaGuia),monthKey(chunk[j].data.fechaGuia)])if(m)months.add(m)}
@@ -2514,7 +2514,7 @@ async function commitImportOps(kind,ops,onProgress,batchSize){
   });
   for(const r of actual){const g=r.op.key;if(r.op.collection===FB.orders){if(!r.data){delete db.orders[g];delete cloudFP.orders[g]}else{db.orders[g]=r.data;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,r.data));committed.push(g)}}else if(r.op.collection===FB.contacts){db.contacts[g]=r.data;cloudFP.contacts[g]=stableJSON(r.data)}else if(r.op.collection===FB.snapshots){db.snapshots[g]=r.data;cloudFP.snapshots[g]=stableJSON(mapPayload('snapshots',g,r.data))}}
   // Send each confirmed chunk even if a later chunk fails; keep existing live-event / packet format.
-  const send=actual.filter(r=>r.op.collection===FB.orders&&r.data).map(r=>r.op.key);if(send.length)await publishOrderDistribution(kind,send,[]);if(kind==='servi')clearServiPending(actual.filter(r=>r.op.collection===FB.orders).map(r=>r.op.key),[]);const q=importQueue(kind);for(const r of actual){if(r.op.collection===FB.orders)q.orders=q.orders.filter(g=>g!==r.op.key);if(r.op.collection===FB.contacts)q.contacts=q.contacts.filter(g=>g!==r.op.key)}
+  const send=actual.filter(r=>r.op.collection===FB.orders&&r.data).map(r=>r.op.key);if(send.length){if(onProgress)onProgress({phase:'signal',done:done+chunk.length,total:ops.length});await publishOrderDistribution(kind,send,[]);}if(kind==='servi')clearServiPending(actual.filter(r=>r.op.collection===FB.orders).map(r=>r.op.key),[]);const q=importQueue(kind);for(const r of actual){if(r.op.collection===FB.orders)q.orders=q.orders.filter(g=>g!==r.op.key);if(r.op.collection===FB.contacts)q.contacts=q.contacts.filter(g=>g!==r.op.key)}
   done+=chunk.length;localCache();if(onProgress)onProgress({phase:'write',done,total:ops.length});
  }return committed;
 }
@@ -3270,10 +3270,10 @@ $('gestionText').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key
 $('processNormal').addEventListener('click',()=>withImportLease(async()=>{
   const rows=parseTSV($('txtNormal').value);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'normal','resNormal'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processNormal'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Sincronizando...';
   try{
-    await prepareOriflameImport(rows);const r=processNormalRows(rows);
+    await prepareOriflameImport(rows,t=>btn.textContent=t);btn.textContent='Preparando pedidos…';const r=processNormalRows(rows);
     // v66: valida encabezados, protege entregados completos y controla fechas ambiguas sin reescribir históricos.
     renderAll();
-    let hydrated=await hydrateGuidesFromCloudSources(r.changedGuides);let ok=await syncExplicitBulkNow('oriflame',{orderGuides:r.changedGuides});
+    btn.textContent='Completando celulares faltantes…';let hydrated=await hydrateGuidesFromCloudSources(r.changedGuides);let ok=await syncExplicitBulkNow('oriflame',{orderGuides:r.changedGuides,batchSize:150,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});
     showResult('resNormal',`Nuevos: <b>${r.created}</b> · Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Otros couriers omitidos: <b>${r.nonServi}</b> · Sin responsable: <b>${r.unassigned}</b> · Sin canal: <b>${r.missingChannel}</b>${hydrated.length?` · Cruces auxiliares: <b>${hydrated.length}</b>`:''} · Fechas corregidas: <b>${r.dateCorrected||0}</b> · Fecha detectada: <b>${r.dateMode==='DMY'?'DD/MM':r.dateMode==='MDY'?'MM/DD':'AUTO'}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva esta base y reintenta</b>'}`);
     if(ok)$('txtNormal').value='';
   }catch(e){toast('Carga detenida: '+e.message)}finally{btn.disabled=false;btn.textContent=oldText}
@@ -3325,8 +3325,8 @@ async function processFileCore(inputId,type,resultId){
     if(!validateBaseBeforeProcess(rows,type,resultId))return;
     saveSafetyBackup(db,'antes_de_carga');
     if(type==='normal'){
-      await prepareOriflameImport(rows);r=processNormalRows(rows);renderAll();
-      hydrated=await hydrateGuidesFromCloudSources(r.changedGuides);ok=await syncExplicitBulkNow('oriflame',{orderGuides:r.changedGuides});
+      const progress=t=>showResult(resultId,escapeHtml(t));await prepareOriflameImport(rows,progress);progress('Preparando pedidos…');r=processNormalRows(rows);renderAll();
+      progress('Completando celulares faltantes…');hydrated=await hydrateGuidesFromCloudSources(r.changedGuides);ok=await syncExplicitBulkNow('oriflame',{orderGuides:r.changedGuides,batchSize:150,onProgress:p=>progress(p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`)});
     }
     if(type==='servi'){
       await requireImportReady();await firebaseServiPreflight();
@@ -3376,7 +3376,16 @@ async function withImportLease(job){
  catch(e){toast(e.message||'Carga no confirmada');console.error(e)}finally{if(acquired)try{await fsDB.runTransaction(async tx=>{const d=await tx.get(ref);if(d.exists&&d.data().token===token)tx.set(ref,guardedData({token:'',until:0,client:CLIENT_ID}),{merge:false})})}catch(e){console.warn('Liberación de carga',e)}importInProgress=false;}
 }
 async function requireImportReady(){if(!firebaseReady||!fsDB)throw Error('Firebase no conectado');if(!closuresReady){const snap=await fsDB.collection(FB.snapshots).get({source:'server'});snap.forEach(acceptClosureDoc);closuresReady=true;purgeClosedLocal()}if(closingBusy)throw Error('Cierre en curso');}
-async function prepareOriflameImport(rows){await requireImportReady();const mode=detectOriflameDateMode(rows),months=new Set();for(const r of rows){const m=monthKey(isoOriflameDate(oriflameRawDate(r),mode));if(m&&!isMonthExplicitlyClosed(m)&&!confirmedSessionMonths.has(m))months.add(m)}for(const m of months){await loadOrdersMonthOnce(m,{force:true,advanceWatermark:false});} }
+async function prepareOriflameImport(rows,onProgress=()=>{}){
+ await requireImportReady();onProgress('Validando fechas y guías…');
+ const mode=detectOriflameDateMode(rows),missing=new Set(),dates=new Set(),seen=new Map();let invalid=0;
+ for(const r of rows){const courier=N(getObjValue(r,['COURIER']));if(courier&&!courier.includes('SERVIENTREGA'))continue;const g=String(getObjValue(r,['NO GUIA','NO_GUIA','GUIA','WAYBILL_NUMBER'])).trim();if(!g)continue;const dt=isoOriflameDate(oriflameRawDate(r),mode);if(!dt){invalid++;continue}dates.add(dt);if(seen.has(g)&&seen.get(g)!==stableJSON(r))throw Error('Guía duplicada con datos distintos: '+g);seen.set(g,stableJSON(r));if(!isMonthExplicitlyClosed(monthKey(dt))&&!db.orders[g])missing.add(g);}
+ if(invalid)throw Error('Base rechazada: '+invalid+' guías con fecha inválida o vacía. Corrige el archivo antes de cargar.');
+ const today=isoFromDateObj(new Date()),older=new Date();older.setDate(older.getDate()-7);const min=isoFromDateObj(older);const dd=[...dates].sort();
+ if(dd.some(d=>d<min||d>today)&&!confirm('Revisa las fechas de guía detectadas: '+dd[0]+' a '+dd[dd.length-1]+'. Hay fechas fuera de los últimos 7 días. ¿Confirmas que son correctas?'))throw Error('Carga cancelada antes de guardar pedidos.');
+ onProgress('Verificando '+missing.size+' guías no disponibles localmente…');
+ const remote=await getCloudDocsByKeys(FB.orders,[...missing],'guia',true);for(const [g,d] of Object.entries(remote)){db.orders[g]=d;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,d));}
+}
 async function readCloseMonth(m){const b=monthBounds(m);if(!b)throw Error('Mes inválido');const snap=await fsDB.collection(FB.orders).where('fechaGuia','>=',b.start).where('fechaGuia','<',b.end).get({source:'server'});return snap.docs.map(doc=>({id:doc.id,data:stripWriteGuard(doc.data())}));}
 async function closeSelectedMonth(){
  const m=$('dMonth').value;if(!m||closingBusy||importInProgress)return;const previous=db.snapshots[m];if(isMonthExplicitlyClosed(m)&&previous?.purgeState!=='pending')return;
