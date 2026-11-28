@@ -233,7 +233,7 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
     <button data-page="pegar"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg></span><span class="nav-label">Pegar bases</span></button>
     <button data-page="config"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></svg></span><span class="nav-label">Configuración</span></button>
   </div>
-  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v108</span></div>
+  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v109</span></div>
 </aside>
 
 <main class="main">
@@ -700,7 +700,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v108.20261128.1';
+const APP_BUILD='v109.20261128.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -3301,26 +3301,46 @@ $('gestionModal').addEventListener('click',e=>{if(e.target===$('gestionModal'))$
 $('gestionText').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter')$('saveGestion').click()});
 
 // Cargas
+// V109: confirmación visible, sin lecturas ni escrituras adicionales.
+function notifyBaseLoad(type,ok,rows,resultId,clearId,originalValue){
+  const labels={normal:'Oriflame',servi:'Servientrega',tc:'TCIII · Total Control'};
+  const label=labels[type], result=$(resultId), field=$(clearId);
+  let cleared=false;
+  if(ok&&field&&field.value===originalValue){field.value='';cleared=true;}
+  const heading=ok?'✅ Carga completada · '+label:'⚠️ Carga no confirmada · '+label;
+  const detail=(Number.isInteger(rows)?rows.toLocaleString('es-EC')+' filas de origen procesadas. ':'')+(ok?'Firebase sincronizado. '+(cleared?'Cuadro de carga limpiado.':''):'Conserva la base y reintenta.');
+  const summary=result?.textContent||'';
+  if(result){result.style.display='block';result.style.borderColor=ok?'#00A651':'#b42318';result.style.background=ok?'#f1faf6':'#fff5f5';const head=document.createElement('div');head.style.cssText='font-size:14px;font-weight:800;margin-bottom:6px';head.textContent=heading;result.prepend(head);}
+  let notice=document.getElementById('baseLoadNotice109');
+  if(!notice){notice=document.createElement('dialog');notice.id='baseLoadNotice109';notice.style.cssText='width:min(480px,92vw);border:1px solid #b9d7cd;border-radius:16px;padding:22px;box-shadow:0 14px 48px #0003;color:#17211d';document.body.appendChild(notice);}
+  notice.replaceChildren();
+  const title=document.createElement('h2');title.style.cssText='font-size:19px;margin:0 0 10px;color:'+(ok?'#006f36':'#b42318');title.textContent=heading;
+  const body=document.createElement('p');body.textContent=detail;
+  const stats=document.createElement('p');stats.style.cssText='font-size:13px;line-height:1.6;color:#52645b';stats.textContent=summary;
+  const button=document.createElement('button');button.type='button';button.textContent='Aceptar';button.style.cssText='display:block;margin-left:auto;border:0;border-radius:8px;background:#008a43;color:white;padding:10px 22px;font-weight:700';button.onclick=()=>notice.close();
+  notice.append(title,body,stats,button);if(!notice.open){if(typeof notice.showModal==='function')notice.showModal();else alert(heading+'\n'+detail+'\n'+summary);}
+}
+function notifyBaseFailure(type,resultId,error){showResult(resultId,escapeHtml(error?.message||String(error)));notifyBaseLoad(type,false,null,resultId,null,null);}
 $('processNormal').addEventListener('click',()=>withImportLease(async()=>{
-  const rows=parseTSV($('txtNormal').value);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'normal','resNormal'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processNormal'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Sincronizando...';
+  const originalValue=$('txtNormal').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'normal','resNormal'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processNormal'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Sincronizando...';
   try{
     await prepareOriflameImport(rows,t=>btn.textContent=t);btn.textContent='Preparando pedidos…';const r=processNormalRows(rows);
     // v66: valida encabezados, protege entregados completos y controla fechas ambiguas sin reescribir históricos.
     renderAll();
     btn.textContent='Completando celulares faltantes…';let hydrated=await hydrateGuidesFromCloudSources(r.changedGuides);let ok=await syncExplicitBulkNow('oriflame',{orderGuides:r.changedGuides,batchSize:150,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});
     showResult('resNormal',`Nuevos: <b>${r.created}</b> · Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Otros couriers omitidos: <b>${r.nonServi}</b> · Sin responsable: <b>${r.unassigned}</b> · Sin canal: <b>${r.missingChannel}</b>${hydrated.length?` · Cruces auxiliares: <b>${hydrated.length}</b>`:''} · Fechas corregidas: <b>${r.dateCorrected||0}</b> · Fecha detectada: <b>${r.dateMode==='DMY'?'DD/MM':r.dateMode==='MDY'?'MM/DD':'AUTO'}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva esta base y reintenta</b>'}`);
-    if(ok)$('txtNormal').value='';
-  }catch(e){toast('Carga detenida: '+e.message)}finally{btn.disabled=false;btn.textContent=oldText}
+    notifyBaseLoad('normal',ok,rows.length,'resNormal','txtNormal',originalValue);
+  }catch(e){notifyBaseFailure('normal','resNormal',e)}finally{btn.disabled=false;btn.textContent=oldText}
 }));
 $('processServi').addEventListener('click',()=>withImportLease(async()=>{
-  const rows=parseTSV($('txtServi').value);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'servi','resServi'))return;
+  const originalValue=$('txtServi').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'servi','resServi'))return;
   const btn=$('processServi');btn.disabled=true;btn.textContent='Comprobando Firebase...';
   try{
     // v76: no toca datos locales hasta comprobar lectura + escritura real contra el servidor.
     try{await requireImportReady();await firebaseServiPreflight(t=>btn.textContent=t)}catch(err){
       setCloudStatus('Firebase: no disponible para barrido','error');
       showResult('resServi',`<b style="color:#b42318">No se procesó la base.</b> Firebase no respondió correctamente: ${escapeHtml(firebaseErrorText(err))}. Conserva la base y vuelve a intentar.`);
-      return;
+      notifyBaseLoad('servi',false,null,'resServi',null,null);return;
     }
     saveSafetyBackup(db,'antes_de_carga_servientrega');
     btn.textContent='Procesando base...';
@@ -3341,20 +3361,21 @@ $('processServi').addEventListener('click',()=>withImportLease(async()=>{
       clearServiPending(orderTargets,sourceTargets);
       btn.textContent='Completado';
       showResult('resServi',`Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Entregados nuevos: <b>${r.deliveredNow}</b> · Protegidos completos: <b>${r.locked}</b> · Guías no reconocidas: <b>${r.notFound}</b> · Fechas inválidas rechazadas: <b>${r.invalidDate||0}</b> · Enviados a Firebase: <b>${orderTargets.length}</b> · <b>Firebase verificado</b>`);
-      $('txtServi').value='';
+      notifyBaseLoad('servi',true,rows.length,'resServi','txtServi',originalValue);
     }else{
       setServiPending(orderTargets,sourceTargets);
       await resetFirebaseTransport();
       showResult('resServi',`Modificados localmente: <b>${r.updated}</b> · Pendientes de Firebase: <b>${orderTargets.length}</b> · <b style="color:#b42318">NO confirmado en Firebase.</b> La base queda conservada. La conexión fue reiniciada automáticamente; vuelve a pulsar Actualizar status una sola vez para reintentar únicamente los pendientes.`);
+      notifyBaseLoad('servi',false,null,'resServi',null,null);
     }
-  }finally{btn.disabled=false;setTimeout(()=>{btn.textContent='Actualizar status'},250)}
+  }catch(e){notifyBaseFailure('servi','resServi',e)}finally{btn.disabled=false;setTimeout(()=>{btn.textContent='Actualizar status'},250)}
 }));
 $('processTc').addEventListener('click',()=>withImportLease(async()=>{
-  const rows=parseTSV($('txtTc').value);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías modificadas: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);if(ok)$('txtTc').value=''}finally{btn.disabled=false;btn.textContent=oldText}}));
+  const originalValue=$('txtTc').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías modificadas: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);notifyBaseLoad('tc',ok,rows.length,'resTc','txtTc',originalValue)}catch(e){notifyBaseFailure('tc','resTc',e)}finally{btn.disabled=false;btn.textContent=oldText}}));
 async function processFile(inputId,type,resultId){return withImportLease(()=>processFileCore(inputId,type,resultId))}
 async function processFileCore(inputId,type,resultId){
   try{
-    const rows=await rowsFromFile($(inputId));let r,ok=false,hydrated=[];
+    const originalValue=$(inputId).value;const rows=await rowsFromFile($(inputId));let r,ok=false,hydrated=[];
     if(!rows.length)throw new Error('El archivo no contiene filas para procesar.');
     if(!validateBaseBeforeProcess(rows,type,resultId))return;
     saveSafetyBackup(db,'antes_de_carga');
@@ -3376,7 +3397,8 @@ async function processFileCore(inputId,type,resultId){
     }
     if(type==='tc'){const prep=await prepareTcOrdersFromFirebase(rows);r=processTcRows(prep.rows);r.cloudRecovered=prep.loaded;r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>showResult(resultId,p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`)})}
     showResult(resultId,type==='normal'?`Nuevos: <b>${r.created}</b> · Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Otros couriers omitidos: <b>${r.nonServi}</b> · Sin responsable: <b>${r.unassigned}</b> · Sin canal: <b>${r.missingChannel}</b>${hydrated.length?` · Cruces auxiliares: <b>${hydrated.length}</b>`:''} · Fechas corregidas: <b>${r.dateCorrected||0}</b> · Fecha detectada: <b>${r.dateMode==='DMY'?'DD/MM':r.dateMode==='MDY'?'MM/DD':'AUTO'}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:type==='servi'?`Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Entregados nuevos: <b>${r.deliveredNow}</b> · Protegidos completos: <b>${r.locked}</b> · Guías no reconocidas: <b>${r.notFound}</b> · Fechas inválidas rechazadas: <b>${r.invalidDate||0}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:`Actualización global · Guías modificadas: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${r.cloudRecovered?` · Guías recuperadas de Firebase: <b>${r.cloudRecovered}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`)
-  }catch(e){alert(e.message||e)}
+    notifyBaseLoad(type,ok,rows.length,resultId,inputId,originalValue);
+  }catch(e){notifyBaseFailure(type,resultId,e)}
 }
 $('loadNormalFile').addEventListener('click',()=>processFile('fileNormal','normal','resNormal'));$('loadServiFile').addEventListener('click',()=>processFile('fileServi','servi','resServi'));$('loadTcFile').addEventListener('click',()=>processFile('fileTc','tc','resTc'));
 // INFOBIP
