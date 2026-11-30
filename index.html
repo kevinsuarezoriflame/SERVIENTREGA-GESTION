@@ -700,7 +700,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v111.20261128.1';
+const APP_BUILD='v112.20261130.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -3438,28 +3438,66 @@ function purgeClosedLocal(){for(const [g,o] of Object.entries(db.orders)){if(isM
 function acceptClosureDoc(doc){const d=stripWriteGuard(doc.data()||{}),m=d.month||doc.id;if(d.agg&&!d._deleted){db.snapshots[m]=d;cloudFP.snapshots[m]=stableJSON(mapPayload('snapshots',m,d))}}
 function startClosureListener(){if(closureUnsub)return;closureUnsub=fsDB.collection(FB.snapshots).onSnapshot(snap=>{if(snap.metadata.fromCache)return;snap.forEach(acceptClosureDoc);closuresReady=true;auxLoaded.snapshots=true;purgeClosedLocal();scheduleCloudRender()},err=>{closuresReady=false;console.error(err);setCloudStatus('Firebase: cierres no verificados','error')})}
 let importInProgress=false,pendingImportNotice=null;
+// V112: conservar la prueba local de finalización hasta confirmar la liberación.
+const IMPORT_DONE_KEY='servientrega_import_finished_v112';
+let importFinishedToken='';
+try{importFinishedToken=sessionStorage.getItem(IMPORT_DONE_KEY)||''}catch(e){}
+function rememberFinishedImport(token){importFinishedToken=token;try{if(token)sessionStorage.setItem(IMPORT_DONE_KEY,token);else sessionStorage.removeItem(IMPORT_DONE_KEY)}catch(e){}}
 async function withImportLease(job){
  if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso en esta pestaña');return}
  if(!firebaseReady||!fsDB){toast('Firebase no conectado');return}
+ // Web Locks impide duplicados incluso si otra pestaña copió sessionStorage.
+ if(typeof navigator!=='undefined'&&navigator.locks?.request){
+  return navigator.locks.request('servientrega_import_v112',{ifAvailable:true},async lock=>{
+   if(!lock){toast('Hay una carga activa en otra pestaña de este navegador');return}
+   return runImportLeaseV112(job);
+  });
+ }
+ return runImportLeaseV112(job);
+}
+async function runImportLeaseV112(job){
+ if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso en esta pestaña');return}
  importInProgress=true;pendingImportNotice=null;setCloudStatus('Firebase: autorizando carga…','saving');
- const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false,releaseError=null;
+ const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false,releaseError=null,approvedToken='';
+ const acquire=()=>fsDB.runTransaction(async tx=>{
+  const d=await tx.get(ref),v=d.exists?stripWriteGuard(d.data()):{};
+  if(v.token&&Number(v.until)>Date.now()){
+   const own=v.client===CLIENT_ID;
+   const finished=own&&v.token===importFinishedToken;
+   if(!finished&&!(own&&v.token===approvedToken)){
+    const err=Error('Hay un bloqueo de carga '+(own?'de esta sesión':'de otra sesión')+'. Vence a las '+new Date(Number(v.until)).toLocaleTimeString('es-EC')+'.');
+    err.importLock={own,token:v.token};throw err;
+   }
+  }
+  tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+30*60000}),{merge:false});
+ });
  try{
-  await fsDB.runTransaction(async tx=>{const d=await tx.get(ref),v=d.exists?stripWriteGuard(d.data()):{};
-   if(v.token&&Number(v.until)>Date.now())throw Error('Bloqueo de carga activo. '+(v.client===CLIENT_ID?'Corresponde a esta sesión. ':'Puede corresponder a otra sesión o a una carga anterior. ')+'Vence a las '+new Date(Number(v.until)).toLocaleTimeString('es-EC')+'. Si nadie está cargando, un administrador puede liberar el bloqueo.');
-   tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+30*60000}),{merge:false});});
-  acquired=true;return await job();
- }catch(e){console.error(e);alert(e.message||'Carga no confirmada');}
+  try{await acquire()}catch(e){
+   // Los bloqueos antiguos no tienen prueba de finalización. Nunca asumir que
+   // una sesión duplicada o una carga anterior interrumpida está inactiva.
+   if(!e.importLock?.own)throw e;
+   if(!confirm('Existe un bloqueo anterior de esta sesión. ¿Confirmas que ninguna carga de Oriflame, Servientrega o TCIII está ejecutándose en otra pestaña o equipo?\n\nAceptar: recuperar el bloqueo e iniciar esta carga. Cancelar: conservar el bloqueo.')){
+    setCloudStatus('Firebase: carga cancelada','');return;
+   }
+   approvedToken=e.importLock.token;await acquire();
+  }
+  acquired=true;rememberFinishedImport('');
+  return await job();
+ }catch(e){console.error(e);setCloudStatus('Firebase: carga no iniciada o interrumpida','error');alert(e.message||'Carga no confirmada');}
  finally{
   if(acquired){
+   // El trabajo ya terminó (éxito, error o cancelación); no se borra ningún pedido.
+   rememberFinishedImport(token);
    for(let attempt=0;attempt<3;attempt++){
-    try{await fsDB.runTransaction(async tx=>{const d=await tx.get(ref);if(d.exists&&d.data().token===token)tx.set(ref,guardedData({token:'',until:0,client:CLIENT_ID}),{merge:false})});releaseError=null;break;}
+    try{await fsDB.runTransaction(async tx=>{const d=await tx.get(ref);if(d.exists&&d.data().token===token)tx.set(ref,guardedData({token:'',until:0,client:CLIENT_ID}),{merge:false})});releaseError=null;rememberFinishedImport('');break;}
     catch(e){releaseError=e;console.warn('Liberación de carga',e);if(attempt<2)await new Promise(r=>setTimeout(r,500*(attempt+1)));}
    }
   }
   importInProgress=false;
   const notice=pendingImportNotice;pendingImportNotice=null;
-  if(notice){if(releaseError){const result=$(notice[3]);if(result)result.append(document.createTextNode(' · Advertencia: no se pudo liberar el bloqueo de carga. No inicies otra carga hasta liberarlo.'));}notifyBaseLoad(...notice);}
-  else if(releaseError)alert('No se pudo liberar el bloqueo de carga. No inicies otra carga hasta liberarlo.');
+  if(releaseError)setCloudStatus('Firebase: liberación pendiente; se reintentará al cargar','error');
+  if(notice){if(releaseError){const result=$(notice[3]);if(result)result.append(document.createTextNode(' · Aviso: no se confirmó la liberación del bloqueo. La próxima carga de esta sesión intentará recuperarlo automáticamente.'));}notifyBaseLoad(...notice);}
+  else if(releaseError)alert('No se confirmó la liberación del bloqueo. La próxima carga de esta sesión intentará recuperarlo automáticamente.');
  }
 }
 async function requireImportReady(){if(!firebaseReady||!fsDB)throw Error('Firebase no conectado');if(!closuresReady){const snap=await fsDB.collection(FB.snapshots).get({source:'server'});snap.forEach(acceptClosureDoc);closuresReady=true;purgeClosedLocal()}if(closingBusy)throw Error('Cierre en curso');}
