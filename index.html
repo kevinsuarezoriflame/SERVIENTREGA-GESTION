@@ -606,7 +606,7 @@ TESTSYNC202609..." style="width:100%;min-height:120px;resize:vertical;border:1px
     <h3>Gestión del pedido</h3>
     <div id="gestionMeta" style="font-size:11px;color:#607069;margin-bottom:9px"></div>
     <input type="hidden" id="gestionGuide">
-    <textarea id="gestionText" placeholder="Escribe el comentario de gestión..."></textarea>
+    <textarea id="gestionText" placeholder="Escribe el comentario de gestión..."></textarea><div id="gestionSaveStatus113" role="status" aria-live="polite" style="margin-top:8px;font-size:12px;white-space:pre-wrap"></div>
     <div class="modal-actions">
       <button class="btn" id="cancelGestion">Cancelar</button>
       <button class="btn btn-green" id="saveGestion">Guardar</button>
@@ -700,7 +700,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v112.20261130.1';
+const APP_BUILD='v113.20261130.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -2533,6 +2533,7 @@ async function commitImportOps(kind,ops,onProgress,batchSize){
   if(onProgress)onProgress({phase:'write',done,total:ops.length});
   setCloudStatus(`Firebase: validando y guardando ${done}/${ops.length} · ${kind}`,'saving');
   const actual=await fsDB.runTransaction(async tx=>{
+   if(activeImportToken113){if(importLeaseError113)throw importLeaseError113;const lease=await tx.get(fsDB.collection(FB.sync).doc('import_lock_v105'));if(!lease.exists||lease.data().token!==activeImportToken113||Number(lease.data().until)<=Date.now())throw Error('Bloqueo de carga vencido o perdido. Reintenta la base.');}
    const docs=await Promise.all(chunk.map(op=>tx.get(fsDB.collection(op.collection).doc(safeDocId(op.key)))));
    const months=new Set();for(let j=0;j<chunk.length;j++){if(chunk[j].collection!==FB.orders)continue;const d=docs[j].exists?stripWriteGuard(docs[j].data()):chunk[j].data;for(const m of [monthKey(d.fechaGuia),monthKey(chunk[j].data.fechaGuia)])if(m)months.add(m)}
    const closed=new Set();await Promise.all([...months].map(async m=>{const d=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(m)));if(d.exists&&snapshotClosesMonth(m,stripWriteGuard(d.data())))closed.add(m)}));
@@ -2548,7 +2549,7 @@ async function commitImportOps(kind,ops,onProgress,batchSize){
   });
   for(const r of actual){const g=r.op.key;if(r.op.collection===FB.orders){if(!r.data){delete db.orders[g];delete cloudFP.orders[g]}else{db.orders[g]=r.data;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,r.data));committed.push(g)}}else if(r.op.collection===FB.contacts){db.contacts[g]=r.data;cloudFP.contacts[g]=stableJSON(r.data)}else if(r.op.collection===FB.snapshots){db.snapshots[g]=r.data;cloudFP.snapshots[g]=stableJSON(mapPayload('snapshots',g,r.data))}}
   // Send each confirmed chunk even if a later chunk fails; keep existing live-event / packet format.
-  const send=actual.filter(r=>r.op.collection===FB.orders&&r.data).map(r=>r.op.key);if(send.length){setCloudStatus(`Firebase: distribuyendo ${done+chunk.length}/${ops.length} · ${kind}`,'saving');if(onProgress)onProgress({phase:'signal',done:done+chunk.length,total:ops.length});await publishOrderDistribution(kind,send,[]);}if(kind==='servi')clearServiPending(actual.filter(r=>r.op.collection===FB.orders).map(r=>r.op.key),[]);const q=importQueue(kind);for(const r of actual){if(r.op.collection===FB.orders)q.orders=q.orders.filter(g=>g!==r.op.key);if(r.op.collection===FB.contacts)q.contacts=q.contacts.filter(g=>g!==r.op.key)}
+  const send=actual.filter(r=>r.op.collection===FB.orders&&r.data&&r.changed).map(r=>r.op.key);if(send.length){setCloudStatus(`Firebase: distribuyendo ${done+chunk.length}/${ops.length} · ${kind}`,'saving');if(onProgress)onProgress({phase:'signal',done:done+chunk.length,total:ops.length});await publishOrderDistribution(kind,send,[]);}if(kind==='servi')clearServiPending(actual.filter(r=>r.op.collection===FB.orders).map(r=>r.op.key),[]);const q=importQueue(kind);for(const r of actual){if(r.op.collection===FB.orders)q.orders=q.orders.filter(g=>g!==r.op.key);if(r.op.collection===FB.contacts)q.contacts=q.contacts.filter(g=>g!==r.op.key)}
   done+=chunk.length;localCache();if(onProgress)onProgress({phase:'write',done,total:ops.length});
  }return committed;
 }
@@ -2669,17 +2670,17 @@ function tcRowsForServientrega(rows){
   return (rows||[]).filter(r=>{const courier=tcCourierValue(r);return !courier||courier.includes('SERVIENTREGA')});
 }
 // V111: recuperar exclusivamente las guías TCIII ausentes de la memoria local.
+const tcAbsent113=new Map();
 async function prepareTcOrdersFromFirebase(rows){
- await requireImportReady();const rr=tcRowsForServientrega(rows);
+ await requireImportReady();const filtered=tcRowsForServientrega(rows),rr=filtered.filter(r=>{const raw=getObjValue(r,['AWB_DATE','FECHA GUIA','FECHA_GUIA']);const dt=isoDate(raw);return !dt||!isMonthExplicitlyClosed(monthKey(dt));});
  const guides=[...new Set(rr.map(r=>String(getObjValue(r,['WAYBILL_NUMBER','GUIA','NO GUIA','NO_GUIA'])).trim()).filter(Boolean))];
- const missing=guides.filter(g=>!db.orders[g]);
- showResult('resTc',`Verificando ${missing.length} guías TCIII fuera de la memoria local…`);
- const remote=await getCloudDocsByKeys(FB.orders,missing,'guia',true);
- let loaded=0;
- for(const [g,d] of Object.entries(remote)){
-  if(!orderWritable(d)||db.orders[g])continue;
-  db.orders[g]=d;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,d));loaded++;
- }
+ const now=Date.now();for(const [g,t] of tcAbsent113)if(t<=now)tcAbsent113.delete(g);
+ const missing=guides.filter(g=>!db.orders[g]&&!tcAbsent113.has(g));
+ showResult('resTc',`TCIII: ${guides.length} guías únicas · ${missing.length} búsquedas remotas necesarias`);
+ const remote=await getCloudDocsByKeys(FB.orders,missing,'guia',true);let loaded=0;
+ for(const g of missing)if(!remote[g])tcAbsent113.set(g,Date.now()+120000);
+ for(const [g,d] of Object.entries(remote)){if(!orderWritable(d)||db.orders[g])continue;db.orders[g]=d;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,d));loaded++;}
+ console.info('TCIII V113', {unique:guides.length,requested:missing.length,found:Object.keys(remote).length,loaded,closedRows:filtered.length-rr.length});
  return {rows:rr,loaded,requested:missing.length,omitted:rows.length-rr.length};
 }
 
@@ -2690,7 +2691,7 @@ function processTcRows(rows){
  const socio=val(['SOCIO','CODIGO11','CODIGO SOCIO','CODIGO_SOCIO','COD SOCIO']),nombre=val(['NOMBRE_SOCIO','NOMBRE SOCIO','NOMBRE12','SOCIO_NOMBRE','NOMBRE DEL SOCIO']),phone=cleanPhone(val(['TELEFONO_SOCIO','CELULAR13','CELULAR SOCIO','CELULAR','TELEFONO'])),ref=val(['REFERENCIAS','REFERENCIA23','REFERENCIA']),agencia=val(['SERVICE_CENTRE_NAME','SERVICE CENTRE NAME','NOMBRE CENTRO','NOMBRE_CENTRO','NOMBRE OFICINA','NOMBRE_OFICINA','OFICINA','AGENCIA','PUNTO RETIRO','PUNTO_RETIRO']);
  const fill=(k,v)=>{if(!String(o[k]??'').trim()&&v&&!o._editedFields?.[k])o[k]=v};
  fill('socio',socio);fill('nombreSocio',nombre);fill('referencia',ref);if(!socio||!o.socio||socio===o.socio)fill('celular',phone);if(o.canal==='PUP'&&agencia){for(const k of ['destinatarioOrigen','destinatario'])if(!o._editedFields?.[k]&&missingPupDestination(o,k))o[k]=agencia}
- if(sameOrder(before,o)){unchanged++;if(!cloudFP.orders[guia]||stableJSON(mapPayload('orders',guia,o))!==cloudFP.orders[guia])changed.add(guia);if(o.socio&&o.celular&&db.contacts[o.socio]?.phone===o.celular&&cloudFP.contacts[o.socio]!==stableJSON(mapPayload('contacts',o.socio,db.contacts[o.socio])))touched.add(o.socio);continue}
+ if(sameOrder(before,o)){unchanged++;if(cloudFP.orders[guia]&&stableJSON(mapPayload('orders',guia,o))!==cloudFP.orders[guia])changed.add(guia);if(o.socio&&o.celular&&db.contacts[o.socio]?.phone===o.celular&&cloudFP.contacts[o.socio]!==stableJSON(mapPayload('contacts',o.socio,db.contacts[o.socio])))touched.add(o.socio);continue}
  if(!before.celular&&o.celular){recovered++;if(o.socio&&phone===o.celular&&(!socio||socio===o.socio)){const had=db.contacts[o.socio]?.phone;if(registerContact(o.socio,phone)){touched.add(o.socio);if(had)masterUpdated++;else masterAdded++}}}
  o._syncClient=CLIENT_ID;o._syncAt=Date.now();changed.add(guia);
  }localCache();return{guideMatches:changed.size,matched:matched.size,notFound:notFound.size,excluded:excluded.size,unchanged,masterAdded,masterUpdated,recovered,serviRows:rows.length,nonServi,stored:0,changedGuides:[...changed],sourceGuides:[],contactSocios:[...touched],guidePhoneGuides:[]};
@@ -3269,7 +3270,7 @@ window.addEventListener('scroll',hideGestionTip,true);
 window.addEventListener('resize',hideGestionTip);
 
 $('ordersTable').addEventListener('change',e=>{const cb=e.target.closest('[data-bulk-guia]');if(!cb)return;const g=String(cb.dataset.bulkGuia);if(cb.checked)bulkClaimSelected.add(g);else bulkClaimSelected.delete(g);updateBulkClaimUI();cb.closest('tr')?.classList.toggle('bulk-selected',cb.checked)});
-$('ordersTable').addEventListener('click',e=>{const fs=e.target.closest('[data-sort-date]');if(fs){dateSort=dateSort==='desc'?'asc':'desc';daysSort='';renderOrders(false,true);return}const ds=e.target.closest('[data-sort-days]');if(ds){daysSort=daysSort==='desc'?'asc':'desc';dateSort='';renderOrders(false,true);return}const abtn=e.target.closest('[data-edit-address]');if(abtn){const o=db.orders[abtn.dataset.editAddress];if(!o)return;$('addressEditGuide').value=o.guia;$('addressEditValue').value=o.direccion||'';$('addressEditMeta').innerHTML=`Guía <b>${escapeHtml(o.guia)}</b> · ${escapeHtml(o.destinatario||'')}`;$('addressEditModal').style.display='flex';setTimeout(()=>$('addressEditValue').focus(),20);return}const dbtn=e.target.closest('[data-edit-delivery]');if(dbtn){const o=db.orders[dbtn.dataset.editDelivery];if(!o)return;$('deliveryEditGuide').value=o.guia;$('deliveryEditStatus').value=o.status||'';$('deliveryEditDate').value=effectiveDeliveryDate(o)||'';$('deliveryEditMeta').innerHTML=`Guía <b>${escapeHtml(o.guia)}</b> · ${escapeHtml(o.destinatario||'')}`;$('deliveryEditModal').style.display='flex';return}const gb=e.target.closest('[data-gestion]');if(gb){const o=db.orders[gb.dataset.gestion];if(!o)return;$('gestionGuide').value=o.guia;$('gestionText').value=o.gestion||'';$('gestionMeta').innerHTML=`Guía <b>${escapeHtml(o.guia)}</b> · ${escapeHtml(o.destinatario||'')}`;$('gestionModal').style.display='flex';setTimeout(()=>$('gestionText').focus(),20);return}const b=e.target.closest('[data-socio]');if(b){const o=db.orders[b.dataset.socio],sd=socioDataForGuide(o);$('socioBody').innerHTML=`<dt>Guía</dt><dd>${escapeHtml(o.guia)}</dd><dt>Código socio</dt><dd>${escapeHtml(sd.socio||'')}</dd><dt>Nombre socio</dt><dd>${escapeHtml(sd.nombre||'')}</dd><dt>Celular</dt><dd>${escapeHtml(sd.celular||'')}</dd>`;$('socioModal').style.display='flex';return}if(e.target.closest('input,select,button'))return;const tr=e.target.closest('[data-order-row]');if(!tr)return;workingGuide=tr.dataset.orderRow;document.querySelectorAll('#ordersTable tr.working-row').forEach(x=>x.classList.remove('working-row'));tr.classList.add('working-row')});$('ordersTable').addEventListener('change',e=>{const sel=e.target.closest('[data-assign-owner]');if(!sel)return;const guia=sel.dataset.assignOwner,owner=sel.value,o=db.orders[guia];if(!o||!owner)return;o.responsable=owner;o.manualResponsable=true;o._editedFields=markEditedFields(o,['responsable']);updateOrderLive(guia,{responsable:owner,manualResponsable:true,_editedFields:o._editedFields});toast(`Guía ${guia} asignada a ${owner}`)});$('ordersTable').addEventListener('change',e=>{const el=e.target,guia=el.dataset.edit,field=el.dataset.field;if(!guia||!field)return;const o=db.orders[guia],patch={},before=String(o?.[field]??'');if(field==='celular'){o.celular=cleanPhone(el.value);patch.celular=o.celular;if(o.celular)rememberGuidePhone(o.guia,o.celular,'Manual');if(o.socio&&o.celular)registerContact(o.socio,o.celular,'Manual');syncAuxContactBackground(o)}else if(field==='socio'){o.socio=String(el.value).trim();hydrateContact(o);patch.socio=o.socio;patch.celular=o.celular||''}else{o[field]=el.value;patch[field]=el.value}if(String(o?.[field]??'')!==before){o._editedFields=markEditedFields(o,[field]);patch._editedFields=o._editedFields}updateOrderLive(guia,patch);toast('Pedido actualizado')});function orderExportShape(o){return {
+$('ordersTable').addEventListener('click',e=>{const fs=e.target.closest('[data-sort-date]');if(fs){dateSort=dateSort==='desc'?'asc':'desc';daysSort='';renderOrders(false,true);return}const ds=e.target.closest('[data-sort-days]');if(ds){daysSort=daysSort==='desc'?'asc':'desc';dateSort='';renderOrders(false,true);return}const abtn=e.target.closest('[data-edit-address]');if(abtn){const o=db.orders[abtn.dataset.editAddress];if(!o)return;$('addressEditGuide').value=o.guia;$('addressEditValue').value=o.direccion||'';$('addressEditMeta').innerHTML=`Guía <b>${escapeHtml(o.guia)}</b> · ${escapeHtml(o.destinatario||'')}`;$('addressEditModal').style.display='flex';setTimeout(()=>$('addressEditValue').focus(),20);return}const dbtn=e.target.closest('[data-edit-delivery]');if(dbtn){const o=db.orders[dbtn.dataset.editDelivery];if(!o)return;$('deliveryEditGuide').value=o.guia;$('deliveryEditStatus').value=o.status||'';$('deliveryEditDate').value=effectiveDeliveryDate(o)||'';$('deliveryEditMeta').innerHTML=`Guía <b>${escapeHtml(o.guia)}</b> · ${escapeHtml(o.destinatario||'')}`;$('deliveryEditModal').style.display='flex';return}const gb=e.target.closest('[data-gestion]');if(gb){const o=db.orders[gb.dataset.gestion];if(!o)return;$('gestionGuide').value=o.guia;$('gestionText').value=o.gestion||'';gestionBaseline113=String(o.gestion||'');try{const draft=JSON.parse(localStorage.getItem('servi_gestion_draft_'+o.guia)||'null');if(draft&&draft.text!==gestionBaseline113){$('gestionText').value=draft.text;gestionBaseline113=draft.base;}}catch(e){}$('gestionSaveStatus113').textContent='';$('gestionMeta').innerHTML=`Guía <b>${escapeHtml(o.guia)}</b> · ${escapeHtml(o.destinatario||'')}`;$('gestionModal').style.display='flex';setTimeout(()=>$('gestionText').focus(),20);return}const b=e.target.closest('[data-socio]');if(b){const o=db.orders[b.dataset.socio],sd=socioDataForGuide(o);$('socioBody').innerHTML=`<dt>Guía</dt><dd>${escapeHtml(o.guia)}</dd><dt>Código socio</dt><dd>${escapeHtml(sd.socio||'')}</dd><dt>Nombre socio</dt><dd>${escapeHtml(sd.nombre||'')}</dd><dt>Celular</dt><dd>${escapeHtml(sd.celular||'')}</dd>`;$('socioModal').style.display='flex';return}if(e.target.closest('input,select,button'))return;const tr=e.target.closest('[data-order-row]');if(!tr)return;workingGuide=tr.dataset.orderRow;document.querySelectorAll('#ordersTable tr.working-row').forEach(x=>x.classList.remove('working-row'));tr.classList.add('working-row')});$('ordersTable').addEventListener('change',e=>{const sel=e.target.closest('[data-assign-owner]');if(!sel)return;const guia=sel.dataset.assignOwner,owner=sel.value,o=db.orders[guia];if(!o||!owner)return;o.responsable=owner;o.manualResponsable=true;o._editedFields=markEditedFields(o,['responsable']);updateOrderLive(guia,{responsable:owner,manualResponsable:true,_editedFields:o._editedFields});toast(`Guía ${guia} asignada a ${owner}`)});$('ordersTable').addEventListener('change',e=>{const el=e.target,guia=el.dataset.edit,field=el.dataset.field;if(!guia||!field)return;const o=db.orders[guia],patch={},before=String(o?.[field]??'');if(field==='celular'){o.celular=cleanPhone(el.value);patch.celular=o.celular;if(o.celular)rememberGuidePhone(o.guia,o.celular,'Manual');if(o.socio&&o.celular)registerContact(o.socio,o.celular,'Manual');syncAuxContactBackground(o)}else if(field==='socio'){o.socio=String(el.value).trim();hydrateContact(o);patch.socio=o.socio;patch.celular=o.celular||''}else{o[field]=el.value;patch[field]=el.value}if(String(o?.[field]??'')!==before){o._editedFields=markEditedFields(o,[field]);patch._editedFields=o._editedFields}updateOrderLive(guia,patch);toast('Pedido actualizado')});function orderExportShape(o){return {
   // Columnas de la Base Oriflame: se conservan para la descarga, no se muestran en la pantalla principal.
   'NO GUIA':o.guia,
   'FECHA GUIA':displayDate(o.fechaGuia),
@@ -3308,9 +3309,33 @@ $('addressEditModal').addEventListener('click',e=>{if(e.target===$('addressEditM
 $('cancelDeliveryEdit').addEventListener('click',()=>$('deliveryEditModal').style.display='none');
 $('deliveryEditModal').addEventListener('click',e=>{if(e.target===$('deliveryEditModal'))$('deliveryEditModal').style.display='none'});
 
-$('saveGestion').addEventListener('click',()=>{const guia=$('gestionGuide').value,o=db.orders[guia];if(!o)return;const gestion=$('gestionText').value.trim(),patch={gestion};if(gestion!==String(o.gestion||'')){o._editedFields=markEditedFields(o,['gestion']);patch._editedFields=o._editedFields}$('gestionModal').style.display='none';updateOrderLive(guia,patch,{render:'orders'});toast(gestion?'Gestión guardada':'Gestión eliminada')});
-$('cancelGestion').addEventListener('click',()=>$('gestionModal').style.display='none');
-$('gestionModal').addEventListener('click',e=>{if(e.target===$('gestionModal'))$('gestionModal').style.display='none'});
+// V113: confirmación canónica, sin éxito optimista ni pérdida del borrador.
+let gestionBaseline113='',gestionSaving113=false;
+function persistGestionDraft113(){try{const g=$('gestionGuide').value;if(g)localStorage.setItem('servi_gestion_draft_'+g,JSON.stringify({text:$('gestionText').value,base:gestionBaseline113}));}catch(e){}}
+$('gestionText').addEventListener('input',persistGestionDraft113);
+$('saveGestion').addEventListener('click',async()=>{
+ if(gestionSaving113)return;const guia=$('gestionGuide').value,gestion=$('gestionText').value.trim(),base=gestionBaseline113;
+ const btn=$('saveGestion'),msg=$('gestionSaveStatus113'),cancel=$('cancelGestion'),field=$('gestionText');
+ persistGestionDraft113();if(!firebaseReady||!fsDB){msg.textContent='Sin conexión. Comentario conservado; reintenta.';return;}
+ gestionSaving113=true;btn.disabled=cancel.disabled=field.disabled=true;btn.textContent='Guardando…';msg.style.color='#52645b';msg.textContent='Esperando confirmación de Firebase…';
+ try{
+  const next=await fsDB.runTransaction(async tx=>{
+   const ref=fsDB.collection(FB.orders).doc(safeDocId(guia)),doc=await tx.get(ref);if(!doc.exists)throw Error('La guía ya no existe.');
+   const remote=stripWriteGuard(doc.data()),m=monthKey(remote.fechaGuia),close=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(m)));
+   if(remote._deleted||remote._active===false||(close.exists&&snapshotClosesMonth(m,stripWriteGuard(close.data()))))throw Error('El mes está cerrado.');
+   const current=String(remote.gestion||'');if(current!==base&&current!==gestion){const err=Error('Otro colaborador modificó el comentario. Revisa el texto antes de confirmar.');err.remoteGestion=current;throw err;}
+   if(current===gestion)return remote;
+   const next={...remote,gestion,_editedFields:markEditedFields(remote,['gestion']),_syncClient:CLIENT_ID,_syncAt:Date.now()};tx.set(ref,guardedData(next),{merge:false});return next;
+  });
+  if(!db.orders[guia]||Number(db.orders[guia]._syncAt||0)<=Number(next._syncAt||0))applyServerOrder(guia,next);
+  try{localStorage.removeItem('servi_gestion_draft_'+guia)}catch(e){};
+  msg.textContent='Guardado confirmado por Firebase.'; $('gestionModal').style.display='none';toast(gestion?'Gestión guardada en Firebase':'Gestión eliminada en Firebase');flashSaved();scheduleCloudRender();
+  try{await publishOrderDistribution('order',[guia],[])}catch(e){console.error(e);setCloudStatus('Comentario guardado; aviso a otros equipos pendiente','error');toast('Comentario guardado. Sincronización de aviso pendiente.');}
+ }catch(e){console.error(e);msg.style.color='#b42318';msg.textContent=(e.message||'Firebase no confirmó el guardado')+'\nTu texto se conserva. Puedes reintentar.';if(typeof e.remoteGestion==='string'){msg.textContent+='\nComentario actual en servidor: '+e.remoteGestion;if(confirm('Otro colaborador guardó este comentario: '+e.remoteGestion+'\n\n¿Deseas conservar tu borrador y habilitar un nuevo intento para reemplazarlo?')){gestionBaseline113=e.remoteGestion;persistGestionDraft113();}}}
+ finally{gestionSaving113=false;btn.disabled=cancel.disabled=field.disabled=false;btn.textContent='Guardar';}
+});
+$('cancelGestion').addEventListener('click',()=>{if(!gestionSaving113)$('gestionModal').style.display='none'});
+$('gestionModal').addEventListener('click',e=>{if(!gestionSaving113&&e.target===$('gestionModal'))$('gestionModal').style.display='none'});
 $('gestionText').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter')$('saveGestion').click()});
 
 // Cargas
@@ -3437,7 +3462,7 @@ function orderWritable(o){return !!o&&!o._deleted&&o._active!==false&&!isMonthEx
 function purgeClosedLocal(){for(const [g,o] of Object.entries(db.orders)){if(isMonthExplicitlyClosed(monthKey(o.fechaGuia))){delete db.orders[g];delete cloudFP.orders[g];for(const k of ['tc','servi','guidePhones']){delete db.sources[k][g];delete cloudFP[k][g]}}}localCache()}
 function acceptClosureDoc(doc){const d=stripWriteGuard(doc.data()||{}),m=d.month||doc.id;if(d.agg&&!d._deleted){db.snapshots[m]=d;cloudFP.snapshots[m]=stableJSON(mapPayload('snapshots',m,d))}}
 function startClosureListener(){if(closureUnsub)return;closureUnsub=fsDB.collection(FB.snapshots).onSnapshot(snap=>{if(snap.metadata.fromCache)return;snap.forEach(acceptClosureDoc);closuresReady=true;auxLoaded.snapshots=true;purgeClosedLocal();scheduleCloudRender()},err=>{closuresReady=false;console.error(err);setCloudStatus('Firebase: cierres no verificados','error')})}
-let importInProgress=false,pendingImportNotice=null;
+let importInProgress=false,pendingImportNotice=null,activeImportToken113='',importLeaseError113=null;
 // V112: conservar la prueba local de finalización hasta confirmar la liberación.
 const IMPORT_DONE_KEY='servientrega_import_finished_v112';
 let importFinishedToken='';
@@ -3458,7 +3483,7 @@ async function withImportLease(job){
 async function runImportLeaseV112(job){
  if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso en esta pestaña');return}
  importInProgress=true;pendingImportNotice=null;setCloudStatus('Firebase: autorizando carga…','saving');
- const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false,releaseError=null,approvedToken='';
+ const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false,releaseError=null,approvedToken='',heartbeat=null,renewing=null;
  const acquire=()=>fsDB.runTransaction(async tx=>{
   const d=await tx.get(ref),v=d.exists?stripWriteGuard(d.data()):{};
   if(v.token&&Number(v.until)>Date.now()){
@@ -3469,7 +3494,7 @@ async function runImportLeaseV112(job){
     err.importLock={own,token:v.token};throw err;
    }
   }
-  tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+30*60000}),{merge:false});
+  tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+3*60000}),{merge:false});
  });
  try{
   try{await acquire()}catch(e){
@@ -3481,10 +3506,12 @@ async function runImportLeaseV112(job){
    }
    approvedToken=e.importLock.token;await acquire();
   }
-  acquired=true;rememberFinishedImport('');
+  acquired=true;rememberFinishedImport('');activeImportToken113=token;importLeaseError113=null;
+  heartbeat=setInterval(()=>{if(renewing||importLeaseError113)return;renewing=fsDB.runTransaction(async tx=>{const d=await tx.get(ref);if(!d.exists||d.data().token!==token)throw Error('Se perdió el bloqueo de carga. Reintenta la base.');tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+180000}),{merge:false});}).catch(e=>{importLeaseError113=e;console.warn('Renovación de bloqueo',e)}).finally(()=>{renewing=null});},45000);
   return await job();
  }catch(e){console.error(e);setCloudStatus('Firebase: carga no iniciada o interrumpida','error');alert(e.message||'Carga no confirmada');}
  finally{
+  if(heartbeat)clearInterval(heartbeat);if(renewing)await renewing;activeImportToken113='';importLeaseError113=null;
   if(acquired){
    // El trabajo ya terminó (éxito, error o cancelación); no se borra ningún pedido.
    rememberFinishedImport(token);
