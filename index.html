@@ -265,7 +265,7 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
       <button class="btn btn-green" id="bulkClaimApply" type="button">Aplicar</button>
       <button class="btn" id="bulkClaimCancel" type="button">Cancelar</button>
     </div>
-    <div class="orders-perfbar"><span id="ordersResultInfo">Preparando pedidos…</span><button class="orders-load-more hidden" id="ordersLoadMore" type="button">Cargar más</button></div>
+    <div class="orders-perfbar"><span id="ordersResultInfo">Preparando pedidos…</span><button class="btn" type="button" id="refreshOrders116">Actualizar mes desde Firebase</button><button class="orders-load-more hidden" id="ordersLoadMore" type="button">Cargar más</button></div>
     <div class="table-wrap orders-table-wrap" id="ordersScrollWrap"><table id="ordersTable"></table></div>
     <div class="orders-hscroll" id="ordersHScroll"><div id="ordersHScrollInner"></div></div>
   </div>
@@ -505,6 +505,8 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
       <button class="btn" id="closeAdvancedTools" type="button">×</button>
     </div>
 
+    <div class="panel config-card" style="margin-bottom:12px;padding:16px"><h3>Eliminar Base Oriflame por fecha</h3><p class="rule-note">Selecciona la fecha de guía (FECHA GUIA), no la fecha de importación. Se eliminarán los pedidos de ese día, incluidas sus gestiones y estados. No se modifican las bases auxiliares ni los meses cerrados.</p><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><input type="date" id="eraseOriflameDate" style="padding:8px;border:1px solid #bfd5cd;border-radius:8px"><button class="btn btn-danger" id="eraseOriflameDateRun">Eliminar Base Oriflame</button></div><p id="eraseOriflameDateStatus" role="status" style="font-size:12px;margin-top:10px"></p></div>
+
     <details class="panel" id="syncTestPanel" style="padding:0;overflow:hidden;margin-bottom:12px">
       <summary style="cursor:pointer;padding:14px 16px;font-weight:800;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px">
         <span>🧪 Prueba masiva de sincronización · 100 guías</span>
@@ -700,7 +702,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v113.20261130.1';
+const APP_BUILD='v117.20261201.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -2371,12 +2373,13 @@ function validateBaseBeforeProcess(rows,type,resultId){
 function processNormalRows(rows){
   const dateMode=detectOriflameDateMode(rows);
   let created=0,updated=0,unchanged=0,skipped=0,nonServi=0,unassigned=0,missingChannel=0,dateCorrected=0;
-  const changedGuides=[],createdGuides=[],guidePhoneGuides=[],seenGuides=new Set();
+  const changedGuides=[],createdGuides=[],guidePhoneGuides=[],acceptedGuides=[],seenGuides=new Set();
   for(const r of rows){
     const courier=N(getObjValue(r,['COURIER']));if(courier&&!courier.includes('SERVIENTREGA')){nonServi++;continue}
     const guia=String(getObjValue(r,['NO GUIA','NO_GUIA','GUIA','WAYBILL_NUMBER'])).trim();if(!guia){skipped++;continue}
     if(seenGuides.has(guia)){skipped++;continue}seenGuides.add(guia);
-    const old=db.orders[guia]||{};
+    let old=db.orders[guia]||{};
+    if(old._deleted===true&&old._oriflameDateErase===true&&!isMonthExplicitlyClosed(monthKey(old.fechaGuia))){delete db.orders[guia];delete cloudFP.orders[guia];old={};}
     const incomingDate=isoOriflameDate(oriflameRawDate(r),dateMode);if((old.guia&&!orderWritable(old))||isMonthExplicitlyClosed(monthKey(incomingDate))){skipped++;continue}
     const cod=String(getObjValue(r,['COD DISTR.','COD DISTR','COD_DISTR','SERVICE_CENTRE'])||old.codDistr||'').trim();
     const directCell=cleanPhone(getObjValue(r,['CELULAR','CELULAR13','TELEFONO_SOCIO']));
@@ -2400,11 +2403,12 @@ function processNormalRows(rows){
     o.canal=channel(cod);o.provincia=inferProvince(o);o.responsable=assignOwner(o);reconcileOrder(o);
     if(!o.canal)missingChannel++;if(!o.responsable)unassigned++;
     if(old.guia&&old.fechaGuia&&o.fechaGuia&&old.fechaGuia!==o.fechaGuia)dateCorrected++;
+    acceptedGuides.push(guia);
     if(old.guia){if(sameOrder(old,o)){unchanged++;if(!cloudFP.orders[guia]||stableJSON(mapPayload('orders',guia,o))!==cloudFP.orders[guia])changedGuides.push(guia);continue}updated++}else{created++;createdGuides.push(guia)}
     o._syncClient=CLIENT_ID;o._syncAt=Date.now();db.orders[guia]=o;changedGuides.push(guia);
   }
   localCache();
-  return{created,updated,unchanged,skipped,nonServi,unassigned,missingChannel,dateCorrected,dateMode,changedGuides:[...new Set(changedGuides)],createdGuides:[...new Set(createdGuides)],guidePhoneGuides:[...new Set(guidePhoneGuides)]};
+  return{created,updated,unchanged,skipped,nonServi,unassigned,missingChannel,dateCorrected,dateMode,acceptedGuides,changedGuides:[...new Set(changedGuides)],createdGuides:[...new Set(createdGuides)],guidePhoneGuides:[...new Set(guidePhoneGuides)]};
 }
 function processServiRows(rows){
  let updated=0,unchanged=0,locked=0,notFound=0,empty=0,deliveredNow=0,invalidDate=0;const changedGuides=[],matchedGuides=[],map=new Map(),conflicts=new Set();
@@ -2538,7 +2542,7 @@ async function commitImportOps(kind,ops,onProgress,batchSize){
    const months=new Set();for(let j=0;j<chunk.length;j++){if(chunk[j].collection!==FB.orders)continue;const d=docs[j].exists?stripWriteGuard(docs[j].data()):chunk[j].data;for(const m of [monthKey(d.fechaGuia),monthKey(chunk[j].data.fechaGuia)])if(m)months.add(m)}
    const closed=new Set();await Promise.all([...months].map(async m=>{const d=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(m)));if(d.exists&&snapshotClosesMonth(m,stripWriteGuard(d.data())))closed.add(m)}));
    const results=[];
-   for(let j=0;j<chunk.length;j++){const op=chunk[j],doc=docs[j],old=doc.exists?stripWriteGuard(doc.data()):null;
+   for(let j=0;j<chunk.length;j++){const op=chunk[j],doc=docs[j];let old=doc.exists?stripWriteGuard(doc.data()):null; if(op.collection===FB.orders&&kind==='oriflame'&&old?._deleted===true&&old._oriflameDateErase===true&&!closed.has(monthKey(old.fechaGuia)))old=null;
     if(op.collection===FB.orders){
      if(closed.has(monthKey(op.data.fechaGuia))||(old&&(closed.has(monthKey(old.fechaGuia))||old._deleted||old._active===false))){results.push({op,data:null,changed:false});continue}
      if(!old&&kind!=='oriflame'&&kind!=='recovery'){results.push({op,data:null,changed:false});continue}
@@ -3216,6 +3220,7 @@ document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',a
 document.querySelectorAll('[data-paste]').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('[data-paste]').forEach(x=>x.classList.remove('active'));b.classList.add('active');['normal','servi','tc'].forEach(k=>$('paste-'+k).style.display=b.dataset.paste===k?'block':'none')}));
 // Pedidos
 $('ownerTabs').addEventListener('click',e=>{const b=e.target.closest('[data-owner]');if(!b)return;activeOwner=b.dataset.owner;renderOrders(true)});
+$('refreshOrders116').addEventListener('click',async()=>{const b=$('refreshOrders116'),m=$('pMonth').value;if(!m)return; b.disabled=true;try{if(await switchOrdersMonth(m,{forceServer:true}))toast('Mes actualizado desde Firebase')}finally{b.disabled=false}});
 $('pMonth').addEventListener('change',async()=>{const m=$('pMonth').value;await switchOrdersMonth(m,{forceServer:!confirmedSessionMonths.has(m)})});
 ['pDate','pProvince','pChannel','pStatus','pClaim'].forEach(id=>$(id).addEventListener('change',()=>renderOrders(true)));
 $('pServiStatus').addEventListener('input',debounceOrdersRender);
@@ -3367,7 +3372,9 @@ $('processNormal').addEventListener('click',()=>withImportLease(async()=>{
     // v66: valida encabezados, protege entregados completos y controla fechas ambiguas sin reescribir históricos.
     renderAll();
     btn.textContent='Completando celulares faltantes…';let hydrated=await hydrateGuidesFromCloudSources(r.changedGuides);let ok=await syncExplicitBulkNow('oriflame',{orderGuides:r.changedGuides,batchSize:150,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});
+    if(ok)ok=await verifyOriflameLoad116(r,t=>btn.textContent=t);
     showResult('resNormal',`Nuevos: <b>${r.created}</b> · Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Otros couriers omitidos: <b>${r.nonServi}</b> · Sin responsable: <b>${r.unassigned}</b> · Sin canal: <b>${r.missingChannel}</b>${hydrated.length?` · Cruces auxiliares: <b>${hydrated.length}</b>`:''} · Fechas corregidas: <b>${r.dateCorrected||0}</b> · Fecha detectada: <b>${r.dateMode==='DMY'?'DD/MM':r.dateMode==='MDY'?'MM/DD':'AUTO'}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva esta base y reintenta</b>'}`);
+    if(ok)$('resNormal').insertAdjacentHTML('beforeend',oriflameVerifiedSummary116(r));
     notifyBaseLoad('normal',ok,rows.length,'resNormal','txtNormal',originalValue);
   }catch(e){notifyBaseFailure('normal','resNormal',e)}finally{btn.disabled=false;btn.textContent=oldText}
 }));
@@ -3411,6 +3418,20 @@ $('processServi').addEventListener('click',()=>withImportLease(async()=>{
 }));
 $('processTc').addEventListener('click',()=>withImportLease(async()=>{
   const originalValue=$('txtTc').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías encontradas: <b>${r.matched}</b> · Sin coincidencia activa: <b>${r.notFound}</b> · Excluidas por cierre/inactividad local: <b>${r.excluded}</b> · Guías a sincronizar: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);notifyBaseLoad('tc',ok,rows.length,'resTc','txtTc',originalValue)}catch(e){notifyBaseFailure('tc','resTc',e)}finally{btn.disabled=false;btn.textContent=oldText}}));
+async function verifyOriflameLoad116(r,progress=()=>{}){
+ const guides=r.acceptedGuides||[];
+ if(!guides.length)throw Error('No hay guías Oriflame válidas para guardar. Omitidas: '+r.skipped+' · Otros couriers: '+r.nonServi+'. Revisa fechas y meses cerrados.');
+ progress('Comprobando '+guides.length+' guías en Firebase…');
+ const expected=new Map(guides.map(g=>[g,db.orders[g]?.fechaGuia||'']));
+ const remote=await getCloudDocsByKeys(FB.orders,guides,'guia',true);
+ const missing=[],months=new Set();let confirmed=0;
+ for(const g of guides){const d=remote[g];if(!d||!orderWritable(d)||d.fechaGuia!==expected.get(g)){missing.push(g);continue;}confirmed++;db.orders[g]=d;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,d));const m=orderMonthKey(d);if(m){months.add(m);knownOrderMonths.add(m);}}
+ localCache();renderAll();scheduleCloudRender();
+ r.confirmed116=confirmed;r.missing116=missing.length;r.months116=[...months].sort();
+ if(missing.length)throw Error('Firebase confirmó '+confirmed+' de '+guides.length+' guías. '+missing.length+' no coinciden o no están activas. Ejemplos: '+missing.slice(0,5).join(', ')+'. Conserva el archivo.');
+ return true;
+}
+function oriflameVerifiedSummary116(r){return r.confirmed116!==undefined?' · <b>Guías activas verificadas en Firebase: '+r.confirmed116+'</b> · Mes(es): '+escapeHtml(r.months116.map(monthName).join(', '))+' · Revisa el filtro de mes en Pedidos/Dashboard.':'';}
 async function processFile(inputId,type,resultId){return withImportLease(()=>processFileCore(inputId,type,resultId))}
 async function processFileCore(inputId,type,resultId){
   try{
@@ -3422,6 +3443,7 @@ async function processFileCore(inputId,type,resultId){
       const progress=t=>showResult(resultId,escapeHtml(t));await prepareOriflameImport(rows,progress);progress('Preparando pedidos…');r=processNormalRows(rows);renderAll();
       progress('Completando celulares faltantes…');hydrated=await hydrateGuidesFromCloudSources(r.changedGuides);ok=await syncExplicitBulkNow('oriflame',{orderGuides:r.changedGuides,batchSize:150,onProgress:p=>progress(p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`)});
     }
+    if(type==='normal'&&ok)ok=await verifyOriflameLoad116(r,t=>showResult(resultId,escapeHtml(t)));
     if(type==='servi'){
       await requireImportReady();await firebaseServiPreflight();
       r=processServiRows(rows);renderAll();
@@ -3436,6 +3458,7 @@ async function processFileCore(inputId,type,resultId){
     }
     if(type==='tc'){const prep=await prepareTcOrdersFromFirebase(rows);r=processTcRows(prep.rows);r.cloudRecovered=prep.loaded;r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>showResult(resultId,p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`)})}
     showResult(resultId,type==='normal'?`Nuevos: <b>${r.created}</b> · Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Otros couriers omitidos: <b>${r.nonServi}</b> · Sin responsable: <b>${r.unassigned}</b> · Sin canal: <b>${r.missingChannel}</b>${hydrated.length?` · Cruces auxiliares: <b>${hydrated.length}</b>`:''} · Fechas corregidas: <b>${r.dateCorrected||0}</b> · Fecha detectada: <b>${r.dateMode==='DMY'?'DD/MM':r.dateMode==='MDY'?'MM/DD':'AUTO'}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:type==='servi'?`Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Entregados nuevos: <b>${r.deliveredNow}</b> · Protegidos completos: <b>${r.locked}</b> · Guías no reconocidas: <b>${r.notFound}</b> · Fechas inválidas rechazadas: <b>${r.invalidDate||0}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`:`Actualización global · Guías encontradas: <b>${r.matched}</b> · Sin coincidencia activa: <b>${r.notFound}</b> · Excluidas por cierre/inactividad local: <b>${r.excluded}</b> · Guías a sincronizar: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${r.cloudRecovered?` · Guías recuperadas de Firebase: <b>${r.cloudRecovered}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización</b>'}`)
+    if(type==='normal'&&ok)$(resultId).insertAdjacentHTML('beforeend',oriflameVerifiedSummary116(r));
     notifyBaseLoad(type,ok,rows.length,resultId,inputId,originalValue);
   }catch(e){notifyBaseFailure(type,resultId,e)}
 }
@@ -3838,6 +3861,35 @@ renderAll();
 window.addEventListener('online',()=>{if(staleBuildLocked)return;setCloudStatus('Firebase: reconectando...','saving');try{fsDB?.enableNetwork?.()}catch(e){};if(!fsDB)initFirebase();else if(firebaseReady)retryOrderStreams()});
 window.addEventListener('offline',()=>{firebaseServerLive=false;setCloudStatus('Firebase: sin internet','error')});
 initFirebase();
+
+$('eraseOriflameDateRun').addEventListener('click',()=>withImportLease(async()=>{
+ const date=$('eraseOriflameDate').value,button=$('eraseOriflameDateRun'),status=$('eraseOriflameDateStatus');
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(date)){alert('Selecciona una fecha de guía.');return;}
+ button.disabled=true;let done=0,total=0;
+ try{
+  await requireImportReady();const m=monthKey(date),closeRef=fsDB.collection(FB.snapshots).doc(safeDocId(m));
+  const close=await closeRef.get({source:'server'});if(close.exists&&snapshotClosesMonth(m,stripWriteGuard(close.data())))throw Error('El mes está cerrado. No se modificará.');
+  status.textContent='Consultando pedidos de '+date+'…';
+  const snap=await fsDB.collection(FB.orders).where('fechaGuia','==',date).get({source:'server'});
+  const targets=snap.docs.filter(d=>{const v=d.data();return !v._deleted&&v._active!==false});total=targets.length;
+  if(!total){status.textContent='No existen pedidos activos para esa fecha.';return;}
+  if(!confirm('¿Deseas eliminar la Base Oriflame del '+date+'?\n'+total+' pedidos, incluidos sus comentarios, gestiones y estados. Podrás cargar nuevamente la base.')){status.textContent='Cancelado.';return;}
+  for(let i=0;i<total;i+=100){
+   const chunk=targets.slice(i,i+100);
+   const removed=await fsDB.runTransaction(async tx=>{
+    const lease=await tx.get(fsDB.collection(FB.sync).doc('import_lock_v105'));
+    if(importLeaseError113||!activeImportToken113||!lease.exists||lease.data().token!==activeImportToken113||Number(lease.data().until)<=Date.now())throw Error('Bloqueo de carga perdido.');
+    const c=await tx.get(closeRef);if(c.exists&&snapshotClosesMonth(m,stripWriteGuard(c.data())))throw Error('El mes está cerrado.');
+    const docs=await Promise.all(chunk.map(d=>tx.get(d.ref))),out=[];
+    for(const doc of docs){if(!doc.exists)continue;const v=stripWriteGuard(doc.data());if(v.fechaGuia!==date||v._deleted||v._active===false)continue;const g=String(v.guia||decodeURIComponent(doc.id)),now=Date.now();tx.set(doc.ref,guardedData({guia:g,fechaGuia:date,_oriflameDateErase:true,_deleted:true,_active:false,_deletedAt:now,_syncAt:now,_syncClient:CLIENT_ID}),{merge:false});out.push(g);}return out;
+   });
+   for(const g of removed){delete db.orders[g];delete cloudFP.orders[g];for(const k of ['oriflame','servi','tc']){const q=importQueue(k);q.orders=q.orders.filter(x=>x!==g);} }
+   clearServiPending(removed,[]);done+=removed.length;localCache();renderAll();status.textContent='Eliminados '+done+' de '+total+'…';
+   await publishOrderDistribution('oriflame-date-erase',[],removed);
+  }
+  status.textContent='Eliminación confirmada: '+done+' pedidos de '+date+'.';toast(status.textContent);setCloudStatus('Firebase: ✓ '+done+' pedidos eliminados');
+ }catch(e){status.textContent='Operación interrumpida. Confirmados: '+done+' de '+total+'. '+e.message;throw e;}finally{button.disabled=false;}
+}));
 </script>
 </body>
 </html>
