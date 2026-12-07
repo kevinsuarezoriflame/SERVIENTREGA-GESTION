@@ -702,7 +702,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v118.20261207.1';
+const APP_BUILD='v119.20261207.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -1420,12 +1420,23 @@ function syncAuxContactBackground(o){
   // por guía salvo que sea un cruce futuro sin pedido activo.
   Promise.allSettled(jobs).then(res=>{if(res[0]?.status==='fulfilled'&&o.socio&&db.contacts[o.socio])cloudFP.contacts[o.socio]=stableJSON(mapPayload('contacts',o.socio,db.contacts[o.socio]))}).catch(()=>{});
 }
+// V119: validate the individual guide and its closure in the same transaction.
+async function readEditableOrder119(tx,ref){
+ const doc=await tx.get(ref);if(!doc.exists)throw Error('La guía no existe en Firebase.');
+ const remote=stripWriteGuard(doc.data()),month=monthKey(remote.fechaGuia);
+ if(!month)throw Error('La guía no tiene fecha válida.');
+ if(remote._deleted||remote._active===false)throw Error('La guía está eliminada o inactiva.');
+ const close=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(month)));
+ if(close.exists&&snapshotClosesMonth(month,stripWriteGuard(close.data())))throw Error('Mes cerrado en Firebase: '+month);
+ return remote;
+}
+function editError119(err){return (err?.code?'['+err.code+'] ':'')+(err?.message||String(err));}
 function updateOrderLive(guia,patch,{render='smart'}={}){
- const o=db.orders[guia];if(!o||!orderWritable(o)||!firebaseReady||!closuresReady){toast('No se puede editar sin conexión o en un mes cerrado');return false}
+ const o=db.orders[guia];if(!o||!firebaseReady||!fsDB||staleBuildLocked){toast('No se puede editar: guía no disponible, Firebase sin iniciar o versión antigua');return false}
  const fp=cloudFP.orders[guia],base=fp?JSON.parse(fp):null,meta={_syncClient:CLIENT_ID,_syncAt:Date.now()};Object.assign(o,patch,meta);localCache();
  const fields=Object.keys(patch);if(render==='orders')renderOrders();else if(render==='all')renderAll();else refreshActiveForOrderChange(guia,fields,false);
  setCloudStatus('Firebase: sincronizando...','saving');const ref=fsDB.collection(FB.orders).doc(safeDocId(guia));
- fsDB.runTransaction(async tx=>{const doc=await tx.get(ref);if(!doc.exists)throw Error('La guía ya no existe');const remote=stripWriteGuard(doc.data());const m=monthKey(remote.fechaGuia),close=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(m)));if(remote._deleted||remote._active===false||(close.exists&&snapshotClosesMonth(m,stripWriteGuard(close.data()))))throw Error('El mes está cerrado');
+ fsDB.runTransaction(async tx=>{const remote=await readEditableOrder119(tx,ref);
   for(const k of fields){if(k.startsWith('_')||!base)continue;if(stableJSON(remote[k])!==stableJSON(base[k])&&stableJSON(remote[k])!==stableJSON(patch[k]))throw Error('Otro colaborador modificó '+k+'. Revisa el dato actualizado antes de volver a editar.');}
   const next={...remote,...patch,_syncClient:CLIENT_ID,_syncAt:Date.now()};if(patch._editedFields)next._editedFields={...remote._editedFields,...patch._editedFields};tx.set(ref,guardedData(next),{merge:false});return next;
  }).then(async next=>{db.orders[guia]=next;cloudFP.orders[guia]=stableJSON(mapPayload('orders',guia,next));localCache();await publishOrderDistribution('order',[guia],[]);flashSaved();scheduleCloudRender()}).catch(async err=>{console.error(err);setCloudStatus('Firebase: error al guardar','error');toast(err.message||'No se pudo sincronizar');await fetchOrderFromServer(guia)});return true;
@@ -3315,7 +3326,7 @@ $('ordersTable').addEventListener('click',e=>{if(!deliverySaveBusy118)deliveryFe
 $('saveDeliveryEdit').addEventListener('click',async()=>{
  if(deliverySaveBusy118)return;
  const guia=$('deliveryEditGuide').value,o=db.orders[guia],status=$('deliveryEditStatus').value.trim();
- if(!o||!orderWritable(o)||!firebaseReady||!fsDB||!closuresReady||staleBuildLocked){deliveryFeedback118('No se puede guardar: verifica la conexión y que el mes esté abierto.');return}
+ if(!o){deliveryFeedback118('La guía no está disponible en el panel.');return} if(staleBuildLocked){deliveryFeedback118('Actualiza la versión de la web.');return} if(!firebaseReady||!fsDB){deliveryFeedback118('Firebase no está inicializado. Reintenta cuando se conecte.');return}
  if(!status){deliveryFeedback118('Ingresa el estado.');return}
  const lockedDelivered=isDeliveredStatus(status),fecha=lockedDelivered?isoDate($('deliveryEditDate').value):'';
  if(lockedDelivered&&(!fecha||fecha<isoDate(o.fechaGuia)||fecha>localISODate())){deliveryFeedback118('Ingresa una fecha de entrega válida, entre la fecha de guía y hoy.');return}
@@ -3326,11 +3337,7 @@ $('saveDeliveryEdit').addEventListener('click',async()=>{
  try{
   const ref=fsDB.collection(FB.orders).doc(safeDocId(guia));
   const next=await fsDB.runTransaction(async tx=>{
-   const doc=await tx.get(ref);if(!doc.exists)throw Error('La guía no existe en Firebase.');
-   const remote=stripWriteGuard(doc.data()),month=monthKey(remote.fechaGuia);
-   if(!month)throw Error('La guía no tiene una fecha válida.');
-   const close=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(month)));
-   if(remote._deleted||remote._active===false||(close.exists&&snapshotClosesMonth(month,stripWriteGuard(close.data()))))throw Error('La guía fue eliminada o el mes está cerrado.');
+   const remote=await readEditableOrder119(tx,ref);
    for(const [k,v] of Object.entries({status,fechaEntrega:fecha}))if(stableJSON(remote[k])!==stableJSON(baseline[k])&&stableJSON(remote[k])!==stableJSON(v))throw Error('Otro colaborador modificó '+k+'. Cierra y abre nuevamente la guía.');
    const edited=['status','fechaEntrega'].filter(k=>stableJSON(remote[k])!==stableJSON(k==='status'?status:fecha));
    const data={...remote,status,fechaEntrega:fecha,manualDelivery:true,manualDeliveryAt:new Date().toISOString(),lockedDelivered,_editedFields:markEditedFields(remote,edited),_syncClient:CLIENT_ID,_syncAt:Math.max(Date.now(),Number(remote._syncAt||0)+1)};
@@ -3343,7 +3350,7 @@ $('saveDeliveryEdit').addEventListener('click',async()=>{
   db.orders[guia]=saved;cloudFP.orders[guia]=stableJSON(mapPayload('orders',guia,saved));localCache();renderAll();
   let distributed=true;try{await publishOrderDistribution('order',[guia],[])}catch(err){distributed=false;console.error('Entrega guardada, distribución pendiente',err)}
   $('deliveryEditModal').style.display='none';flashSaved();toast(distributed?'Entrega actualizada y confirmada en Firebase':'Entrega guardada; sincronización con otros equipos pendiente');
- }catch(err){console.error('V118 editar entrega',err);setCloudStatus('Firebase: revisar guardado de entrega','error');deliveryFeedback118((committed?'La escritura fue aceptada, pero falta verificarla: ':'No se confirmó el guardado: ')+(err.message||String(err)));await fetchOrderFromServer(guia)}
+ }catch(err){console.error('V118 editar entrega',err);setCloudStatus('Firebase: revisar guardado de entrega','error');deliveryFeedback118((committed?'La escritura fue aceptada, pero falta verificarla: ':'No se confirmó el guardado: ')+editError119(err));void fetchOrderFromServer(guia)}
  finally{deliverySaveBusy118=false;button.disabled=false;button.textContent='Guardar';controls.forEach(el=>el.disabled=false)}
 });
 $('saveAddressEdit').addEventListener('click',()=>{const guia=$('addressEditGuide').value,o=db.orders[guia];if(!o)return;const direccion=$('addressEditValue').value.trim(),patch={direccion};if(direccion!==String(o.direccion||'')){o._editedFields=markEditedFields(o,['direccion']);patch._editedFields=o._editedFields}$('addressEditModal').style.display='none';updateOrderLive(guia,patch,{render:'orders'});toast('Dirección actualizada')});
@@ -3359,22 +3366,23 @@ $('gestionText').addEventListener('input',persistGestionDraft113);
 $('saveGestion').addEventListener('click',async()=>{
  if(gestionSaving113)return;const guia=$('gestionGuide').value,gestion=$('gestionText').value.trim(),base=gestionBaseline113;
  const btn=$('saveGestion'),msg=$('gestionSaveStatus113'),cancel=$('cancelGestion'),field=$('gestionText');
- persistGestionDraft113();if(!firebaseReady||!fsDB){msg.textContent='Sin conexión. Comentario conservado; reintenta.';return;}
+ persistGestionDraft113();if(staleBuildLocked){msg.textContent='Actualiza la versión. Tu comentario se conserva.';return;}if(!firebaseReady||!fsDB){msg.textContent='Sin conexión. Comentario conservado; reintenta.';return;}
  gestionSaving113=true;btn.disabled=cancel.disabled=field.disabled=true;btn.textContent='Guardando…';msg.style.color='#52645b';msg.textContent='Esperando confirmación de Firebase…';
  try{
   const next=await fsDB.runTransaction(async tx=>{
-   const ref=fsDB.collection(FB.orders).doc(safeDocId(guia)),doc=await tx.get(ref);if(!doc.exists)throw Error('La guía ya no existe.');
-   const remote=stripWriteGuard(doc.data()),m=monthKey(remote.fechaGuia),close=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(m)));
-   if(remote._deleted||remote._active===false||(close.exists&&snapshotClosesMonth(m,stripWriteGuard(close.data()))))throw Error('El mes está cerrado.');
+   const ref=fsDB.collection(FB.orders).doc(safeDocId(guia)),remote=await readEditableOrder119(tx,ref);
    const current=String(remote.gestion||'');if(current!==base&&current!==gestion){const err=Error('Otro colaborador modificó el comentario. Revisa el texto antes de confirmar.');err.remoteGestion=current;throw err;}
    if(current===gestion)return remote;
-   const next={...remote,gestion,_editedFields:markEditedFields(remote,['gestion']),_syncClient:CLIENT_ID,_syncAt:Date.now()};tx.set(ref,guardedData(next),{merge:false});return next;
+   const next={...remote,gestion,_editedFields:markEditedFields(remote,['gestion']),_syncClient:CLIENT_ID,_syncAt:Math.max(Date.now(),Number(remote._syncAt||0)+1)};tx.set(ref,guardedData(next),{merge:false});return next;
   });
-  if(!db.orders[guia]||Number(db.orders[guia]._syncAt||0)<=Number(next._syncAt||0))applyServerOrder(guia,next);
+  const verified=await firebaseTimeout(fsDB.collection(FB.orders).doc(safeDocId(guia)).get({source:'server'}),15000,'Verificación de comentario');
+  const saved=verified.exists?stripWriteGuard(verified.data()):null;
+  if(!saved||saved._deleted||saved._active===false||String(saved.gestion||'')!==gestion)throw Error('Firebase no devolvió el comentario solicitado. Revisa la guía antes de reintentar.');
+  if(!db.orders[guia]||Number(db.orders[guia]._syncAt||0)<=Number(saved._syncAt||0))applyServerOrder(guia,saved);
   try{localStorage.removeItem('servi_gestion_draft_'+guia)}catch(e){};
   msg.textContent='Guardado confirmado por Firebase.'; $('gestionModal').style.display='none';toast(gestion?'Gestión guardada en Firebase':'Gestión eliminada en Firebase');flashSaved();scheduleCloudRender();
   try{await publishOrderDistribution('order',[guia],[])}catch(e){console.error(e);setCloudStatus('Comentario guardado; aviso a otros equipos pendiente','error');toast('Comentario guardado. Sincronización de aviso pendiente.');}
- }catch(e){console.error(e);msg.style.color='#b42318';msg.textContent=(e.message||'Firebase no confirmó el guardado')+'\nTu texto se conserva. Puedes reintentar.';if(typeof e.remoteGestion==='string'){msg.textContent+='\nComentario actual en servidor: '+e.remoteGestion;if(confirm('Otro colaborador guardó este comentario: '+e.remoteGestion+'\n\n¿Deseas conservar tu borrador y habilitar un nuevo intento para reemplazarlo?')){gestionBaseline113=e.remoteGestion;persistGestionDraft113();}}}
+ }catch(e){console.error(e);msg.style.color='#b42318';msg.textContent=editError119(e)+'\nTu texto se conserva. Puedes reintentar.';if(typeof e.remoteGestion==='string'){msg.textContent+='\nComentario actual en servidor: '+e.remoteGestion;if(confirm('Otro colaborador guardó este comentario: '+e.remoteGestion+'\n\n¿Deseas conservar tu borrador y habilitar un nuevo intento para reemplazarlo?')){gestionBaseline113=e.remoteGestion;persistGestionDraft113();}}}
  finally{gestionSaving113=false;btn.disabled=cancel.disabled=field.disabled=false;btn.textContent='Guardar';}
 });
 $('cancelGestion').addEventListener('click',()=>{if(!gestionSaving113)$('gestionModal').style.display='none'});
@@ -3522,7 +3530,7 @@ let closingBusy=false,closuresReady=false,closureUnsub=null;
 function orderWritable(o){return !!o&&!o._deleted&&o._active!==false&&!isMonthExplicitlyClosed(monthKey(o.fechaGuia))}
 function purgeClosedLocal(){for(const [g,o] of Object.entries(db.orders)){if(isMonthExplicitlyClosed(monthKey(o.fechaGuia))){delete db.orders[g];delete cloudFP.orders[g];for(const k of ['tc','servi','guidePhones']){delete db.sources[k][g];delete cloudFP[k][g]}}}localCache()}
 function acceptClosureDoc(doc){const d=stripWriteGuard(doc.data()||{}),m=d.month||doc.id;if(d.agg&&!d._deleted){db.snapshots[m]=d;cloudFP.snapshots[m]=stableJSON(mapPayload('snapshots',m,d))}}
-function startClosureListener(){if(closureUnsub)return;closureUnsub=fsDB.collection(FB.snapshots).onSnapshot(snap=>{if(snap.metadata.fromCache)return;snap.forEach(acceptClosureDoc);closuresReady=true;auxLoaded.snapshots=true;purgeClosedLocal();scheduleCloudRender()},err=>{closuresReady=false;console.error(err);setCloudStatus('Firebase: cierres no verificados','error')})}
+function startClosureListener(){if(closureUnsub)return;closureUnsub=fsDB.collection(FB.snapshots).onSnapshot({includeMetadataChanges:true},snap=>{if(snap.metadata.fromCache)return;snap.forEach(acceptClosureDoc);closuresReady=true;auxLoaded.snapshots=true;purgeClosedLocal();scheduleCloudRender()},err=>{closuresReady=false;console.error(err);setCloudStatus('Firebase: cierres no verificados','error')})}
 let importInProgress=false,pendingImportNotice=null,activeImportToken113='',importLeaseError113=null;
 // V112: conservar la prueba local de finalización hasta confirmar la liberación.
 const IMPORT_DONE_KEY='servientrega_import_finished_v112';
