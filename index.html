@@ -576,7 +576,7 @@ TESTSYNC202609..." style="width:100%;min-height:120px;resize:vertical;border:1px
       <input type="date" id="deliveryEditDate" style="width:100%;height:36px;border:1px solid #B9D7CD;border-radius:8px;padding:0 9px">
     </div>
     <div style="font-size:10px;color:#6D7A75;margin-top:8px">Actualiza DÍAS, Dashboard, efectividades e INFOBIP.</div>
-    <div class="modal-actions"><button class="btn" id="cancelDeliveryEdit">Cancelar</button><button class="btn btn-green" id="saveDeliveryEdit">Guardar</button></div>
+    <div id="deliverySaveFeedback" role="status" style="font-size:12px;white-space:pre-wrap;margin-top:10px;color:#b42318"></div><div class="modal-actions"><button class="btn" id="cancelDeliveryEdit">Cancelar</button><button class="btn btn-green" id="saveDeliveryEdit">Guardar</button></div>
   </div>
 </div>
 <div class="modal-bg" id="addressEditModal">
@@ -702,7 +702,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v117.20261201.1';
+const APP_BUILD='v118.20261207.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -3307,7 +3307,45 @@ $('ordersTable').addEventListener('click',e=>{const fs=e.target.closest('[data-s
   'REFERENCIA':o.referencia||o.tcReferencia||''
 }}
 $('exportOrders').addEventListener('click',()=>exportRows(orderRows().map(orderExportShape),'PEDIDOS_SERVIENTREGA.xlsx'));
-$('saveDeliveryEdit').addEventListener('click',()=>{const guia=$('deliveryEditGuide').value,o=db.orders[guia];if(!o)return;const status=$('deliveryEditStatus').value.trim(),lockedDelivered=isDeliveredStatus(status),fecha=lockedDelivered?isoDate($('deliveryEditDate').value):'',manualDeliveryAt=new Date().toISOString(),edited=[];if(status!==String(o.status||''))edited.push('status');if(fecha!==String(o.fechaEntrega||''))edited.push('fechaEntrega');const patch={status,fechaEntrega:fecha,manualDelivery:true,manualDeliveryAt,lockedDelivered};if(edited.length){o._editedFields=markEditedFields(o,edited);patch._editedFields=o._editedFields}$('deliveryEditModal').style.display='none';updateOrderLive(guia,patch,{render:'orders'});toast('Entrega actualizada')});
+// V118: confirmed, server-authoritative delivery editing; never announce an optimistic save.
+let deliverySaveBusy118=false;
+$('deliveryEditModal').addEventListener('click',e=>{if(deliverySaveBusy118&&e.target===$('deliveryEditModal')){e.stopImmediatePropagation();e.preventDefault()}},true);
+const deliveryFeedback118=(message,error=true)=>{const el=$('deliverySaveFeedback');el.textContent=message;el.style.color=error?'#b42318':'#087443'};
+$('ordersTable').addEventListener('click',e=>{if(!deliverySaveBusy118)deliveryFeedback118('')},true);
+$('saveDeliveryEdit').addEventListener('click',async()=>{
+ if(deliverySaveBusy118)return;
+ const guia=$('deliveryEditGuide').value,o=db.orders[guia],status=$('deliveryEditStatus').value.trim();
+ if(!o||!orderWritable(o)||!firebaseReady||!fsDB||!closuresReady||staleBuildLocked){deliveryFeedback118('No se puede guardar: verifica la conexión y que el mes esté abierto.');return}
+ if(!status){deliveryFeedback118('Ingresa el estado.');return}
+ const lockedDelivered=isDeliveredStatus(status),fecha=lockedDelivered?isoDate($('deliveryEditDate').value):'';
+ if(lockedDelivered&&(!fecha||fecha<isoDate(o.fechaGuia)||fecha>localISODate())){deliveryFeedback118('Ingresa una fecha de entrega válida, entre la fecha de guía y hoy.');return}
+ const button=$('saveDeliveryEdit'),controls=[$('cancelDeliveryEdit'),$('deliveryEditStatus'),$('deliveryEditDate')];
+ const baseline={status:o.status,fechaEntrega:o.fechaEntrega};
+ deliverySaveBusy118=true;button.disabled=true;button.textContent='Guardando...';controls.forEach(el=>el.disabled=true);deliveryFeedback118('Guardando en Firebase...',false);
+ let committed=false;
+ try{
+  const ref=fsDB.collection(FB.orders).doc(safeDocId(guia));
+  const next=await fsDB.runTransaction(async tx=>{
+   const doc=await tx.get(ref);if(!doc.exists)throw Error('La guía no existe en Firebase.');
+   const remote=stripWriteGuard(doc.data()),month=monthKey(remote.fechaGuia);
+   if(!month)throw Error('La guía no tiene una fecha válida.');
+   const close=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(month)));
+   if(remote._deleted||remote._active===false||(close.exists&&snapshotClosesMonth(month,stripWriteGuard(close.data()))))throw Error('La guía fue eliminada o el mes está cerrado.');
+   for(const [k,v] of Object.entries({status,fechaEntrega:fecha}))if(stableJSON(remote[k])!==stableJSON(baseline[k])&&stableJSON(remote[k])!==stableJSON(v))throw Error('Otro colaborador modificó '+k+'. Cierra y abre nuevamente la guía.');
+   const edited=['status','fechaEntrega'].filter(k=>stableJSON(remote[k])!==stableJSON(k==='status'?status:fecha));
+   const data={...remote,status,fechaEntrega:fecha,manualDelivery:true,manualDeliveryAt:new Date().toISOString(),lockedDelivered,_editedFields:markEditedFields(remote,edited),_syncClient:CLIENT_ID,_syncAt:Math.max(Date.now(),Number(remote._syncAt||0)+1)};
+   tx.set(ref,guardedData(data),{merge:false});return data;
+  });
+  committed=true;
+  const verified=await firebaseTimeout(ref.get({source:'server'}),15000,'Verificación de entrega');
+  const saved=verified.exists?stripWriteGuard(verified.data()):null;
+  if(!saved||saved._deleted||saved._active===false||saved.status!==status||saved.fechaEntrega!==fecha||saved.lockedDelivered!==lockedDelivered||saved.manualDelivery!==true)throw Error('El servidor no devolvió los valores solicitados. Revisa la guía antes de reintentar.');
+  db.orders[guia]=saved;cloudFP.orders[guia]=stableJSON(mapPayload('orders',guia,saved));localCache();renderAll();
+  let distributed=true;try{await publishOrderDistribution('order',[guia],[])}catch(err){distributed=false;console.error('Entrega guardada, distribución pendiente',err)}
+  $('deliveryEditModal').style.display='none';flashSaved();toast(distributed?'Entrega actualizada y confirmada en Firebase':'Entrega guardada; sincronización con otros equipos pendiente');
+ }catch(err){console.error('V118 editar entrega',err);setCloudStatus('Firebase: revisar guardado de entrega','error');deliveryFeedback118((committed?'La escritura fue aceptada, pero falta verificarla: ':'No se confirmó el guardado: ')+(err.message||String(err)));await fetchOrderFromServer(guia)}
+ finally{deliverySaveBusy118=false;button.disabled=false;button.textContent='Guardar';controls.forEach(el=>el.disabled=false)}
+});
 $('saveAddressEdit').addEventListener('click',()=>{const guia=$('addressEditGuide').value,o=db.orders[guia];if(!o)return;const direccion=$('addressEditValue').value.trim(),patch={direccion};if(direccion!==String(o.direccion||'')){o._editedFields=markEditedFields(o,['direccion']);patch._editedFields=o._editedFields}$('addressEditModal').style.display='none';updateOrderLive(guia,patch,{render:'orders'});toast('Dirección actualizada')});
 $('cancelAddressEdit').addEventListener('click',()=>$('addressEditModal').style.display='none');
 $('addressEditModal').addEventListener('click',e=>{if(e.target===$('addressEditModal'))$('addressEditModal').style.display='none'});
