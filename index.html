@@ -238,7 +238,7 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
     <button data-page="pegar"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg></span><span class="nav-label">Pegar bases</span></button>
     <button data-page="config"><span class="nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h10M18 18h2"/><circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></svg></span><span class="nav-label">Configuración</span></button>
   </div>
-  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v109</span></div>
+  <div class="sidebar-bottom"><span class="live-dot"></span><span id="cloudStatus">Firebase</span><br><span id="buildStatus" style="opacity:.75">v130</span></div>
 </aside>
 
 <main class="main">
@@ -441,6 +441,7 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
 
 <section id="config" class="page">
   <div class="page-head"><h1>Configuración</h1></div>
+  <details class="panel" id="perf130Panel" style="margin-bottom:12px;padding:12px" ontoggle="if(this.open)renderPerf130()"><summary style="cursor:pointer;font-weight:850">Diagnóstico de rendimiento · esta pestaña</summary><p style="font-size:11px;color:#69746f">Contadores parciales locales de las rutas instrumentadas. No incluyen toda la facturación, listeners, índices ni reintentos internos del SDK. Reinician al recargar.</p><pre id="perf130Values" style="white-space:pre-wrap;font:12px/1.8 Segoe UI,Arial,sans-serif;margin:8px 0"></pre></details>
   <div class="config-grid">
     <div class="panel config-card">
       <h3>Responsables</h3>
@@ -701,6 +702,13 @@ let bulkApplyQueue=Promise.resolve();
 let knownOrderMonths=new Set(),loadedOrderMonths=new Set(),validatedOrderMonths=new Set(),monthLoadPromises=new Map();
 let confirmedSessionMonths=new Set(),monthSwitchSeq=0,currentOrdersViewMonth='';
 const $=id=>document.getElementById(id);
+// v130: indicadores locales, no equivalen a facturación de Firestore.
+const perf130={targetReads:0,monthReads:0,deltaReads:0,packetReads:0,transactionReads:0,transactionAttempts:0,fullMonths:0,counts:0,avoidedOriflame:0,tcCachedMisses:0};
+function perfAdd130(key,n=1){perf130[key]+=n;const el=$('perf130Values');if(el&&!$('perf130Panel')?.open)return;if(el)renderPerf130();}
+function renderPerf130(){const el=$('perf130Values');if(!el)return;const labels={targetReads:'Consultas dirigidas: documentos / mínimos',monthReads:'Cargas de mes: documentos / mínimos',deltaReads:'Recuperación delta: documentos / mínimos',packetReads:'Paquetes: documentos / mínimos',transactionReads:'Lecturas explícitas en transacciones de bases',transactionAttempts:'Intentos de transacción de bases',fullMonths:'Cargas completas de mes',counts:'Consultas de conteo (no lecturas facturadas)',avoidedOriflame:'Guías sin segunda lectura: confirmadas en transacción',tcCachedMisses:'Guías TCIII ausentes reutilizadas'};el.textContent=Object.entries(labels).map(([k,v])=>v+': '+perf130[k].toLocaleString('es-EC')).join('\n');}
+let initialOrdersTask130=null,initialOrdersPending130=false,deltaConfirmed130=false;
+const oriflameReceipts130=new Map();
+
 
 const FIREBASE_CONFIG={
   apiKey:"AIzaSyAc9fcVaHVRqIzp6Nwl56KGNpYcILfFgeM",
@@ -710,7 +718,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v129.20261210.1';
+const APP_BUILD='v130.20261212.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -851,7 +859,7 @@ function finishOrdersServerReady(message=''){
   // Si se está cargando un mes que esta PC no tenía, no quitamos el bloqueo
   // hasta que ese seed termine. Para una caché existente, el stream confirmado
   // sí habilita inmediatamente la operación en vivo.
-  if(monthLoadPromises.size||ordersListenerMode==='month-seed')return;
+  if(initialOrdersPending130||monthLoadPromises.size||ordersListenerMode==='month-seed')return;
   setOrdersSourceState('server');
 }
 function scheduleOrdersLocalFallback(){
@@ -1111,9 +1119,9 @@ function writeOrdersWatermark(v){
   try{localStorage.setItem(SYNC_WATERMARK_KEY,String(ordersWatermark))}catch(e){}
 }
 async function catchUpOrdersDeltaOnce(){
-  if(!firebaseReady||!fsDB)return 0;
+  if(!firebaseReady||!fsDB)return null;
   const base=readOrdersWatermark();
-  if(!base)return 0;
+  if(!base)return null;
   const cutoff=Math.max(0,base-DELTA_SAFETY_MS);
   try{
     setCloudStatus('Firebase: recuperando cambios pendientes...','saving');
@@ -1121,6 +1129,7 @@ async function catchUpOrdersDeltaOnce(){
       fsDB.collection(FB.orders).where('_syncAt','>',cutoff).get({source:'server'}),
       30000,'Recuperación de cambios pendientes'
     );
+    perfAdd130('deltaReads',Math.max(1,snap.size));
     let changed=false,maxSeen=base,applied=0;
     for(const doc of snap.docs){
       const d=stripWriteGuard(doc.data()||{}),guia=String(d.guia||decodeURIComponent(doc.id));
@@ -1142,7 +1151,7 @@ async function catchUpOrdersDeltaOnce(){
   }catch(err){
     console.error('Catch-up delta',err);
     setCloudStatus('Firebase: no se pudieron recuperar cambios pendientes','error');
-    return 0;
+    return null;
   }
 }
 function readLiveEventWatermark(){
@@ -1262,6 +1271,7 @@ async function applyBulkManifest(manifest){
   try{
     setCloudStatus(`Firebase: recibiendo ${Number(manifest.count||0)} cambios...`,'saving');
     const snap=await firebaseTimeout(bulkManifestsRef().doc(manifest.batchId).collection('packets').orderBy('index').get({source:'server'}),30000,'Paquetes remotos');
+    perfAdd130('packetReads',Math.max(1,snap.size));
     if(snap.size!==Number(manifest.packetCount))throw new Error("Paquete incompleto");
     let changed=false,applied=0;
     for(const doc of snap.docs){
@@ -1740,6 +1750,7 @@ async function getCloudDocsByKeys(collection,keys,keyField='guia',strict=false){
     const ids=chunk.map(safeDocId);
     try{
       const snap=await fsDB.collection(collection).where(field,'in',ids).get({source:'server'});
+      perfAdd130('targetReads',Math.max(1,snap.size));
       snap.forEach(doc=>{
         const d=stripWriteGuard(doc.data()||{});if(d._deleted)return;
         const key=String(d[keyField]||d.guia||d.socio||decodeURIComponent(doc.id));
@@ -1830,7 +1841,7 @@ async function aggregateMonthCount(month){
     fireMod.where('_active','==',true)
   );
   try{
-    const snap=await firebaseTimeout(fireMod.getCountFromServer(q),15000,`Conteo ${monthName(month)}`);
+    perfAdd130('counts');const snap=await firebaseTimeout(fireMod.getCountFromServer(q),15000,`Conteo ${monthName(month)}`);
     return Number(snap.data().count||0);
   }catch(err){
     // Compatibilidad con proyectos donde aún no exista índice combinado _active + fechaGuia.
@@ -1839,7 +1850,7 @@ async function aggregateMonthCount(month){
       fireMod.where('fechaGuia','>=',b.start),
       fireMod.where('fechaGuia','<',b.end)
     );
-    const snap=await firebaseTimeout(fireMod.getCountFromServer(q),15000,`Conteo ${monthName(month)}`);
+    perfAdd130('counts');const snap=await firebaseTimeout(fireMod.getCountFromServer(q),15000,`Conteo ${monthName(month)}`);
     return Number(snap.data().count||0);
   }
 }
@@ -1891,11 +1902,18 @@ async function switchOrdersMonth(month,{forceServer=false}={}){
   month=String(month||'');if(!month)return false;
   const seq=++monthSwitchSeq;
   showOrdersMonthLoading(month);
-  const local=localMonthCount(month);
   try{
+    if(initialOrdersTask130)await initialOrdersTask130;
+    if(seq!==monthSwitchSeq)return false;
     let ok=true;
-    if(forceServer||!confirmedSessionMonths.has(month)||local===0){
-      ok=await loadOrdersMonthOnce(month,{force:true,advanceWatermark:false,includeInactiveFull:true});
+    if(forceServer||!confirmedSessionMonths.has(month)||!firebaseServerLive){
+      if(!forceServer&&deltaConfirmed130&&firebaseServerLive&&loadedOrderMonths.has(month)&&localMonthCount(month)>0){
+        // Un mes que ya se descargó y recuperó del servidor se valida por conteo.
+        // Si no coincide o falla, se conserva la ruta de conciliación completa.
+        let match=false;try{match=(await validateMonthCheap(month)).match}catch(e){console.warn('Validación mensual',e)}
+        if(match){validatedOrderMonths.add(month);confirmedSessionMonths.add(month)}
+        else ok=await loadOrdersMonthOnce(month,{force:true,advanceWatermark:false,includeInactiveFull:true});
+      }else ok=await loadOrdersMonthOnce(month,{force:true,advanceWatermark:false,includeInactiveFull:true});
     }
     if(seq!==monthSwitchSeq)return false;
     if(!ok)throw new Error('Firebase no confirmó el mes');
@@ -1925,6 +1943,7 @@ async function loadOrdersMonthOnce(month,{force=false,advanceWatermark=false,inc
       fsDB.collection(FB.orders).where('fechaGuia','>=',b.start).where('fechaGuia','<',b.end).get({source:'server'}),
       30000,`Carga ${monthName(month)}`
     );
+    perfAdd130('fullMonths');perfAdd130('monthReads',Math.max(1,snap.size));
     const serverIds=new Set(),pending=new Set(serviPendingState().orders||[]);
     let maxSeen=0;
     snap.forEach(doc=>{
@@ -2052,7 +2071,7 @@ async function startFullOrdersSeed({legacyOrders=false}={}){
   stopOrdersListener();ordersListenerMode='month-check';
   const month=$('pMonth')?.value||openMonths()[0]||calendarMonth(0);
   const localCount=localMonthCount(month);
-  const hasLocalContinuity=localCount>0&&readOrdersWatermark()>0&&!legacyOrders;
+  const hasLocalContinuity=localCount>0&&readOrdersWatermark()>0&&loadedOrderMonths.has(month)&&!legacyOrders;
 
   // Siempre conectamos primero los streams livianos. Una respuesta del servidor,
   // incluso vacía, confirma que esta sesión está realmente EN VIVO.
@@ -2060,16 +2079,20 @@ async function startFullOrdersSeed({legacyOrders=false}={}){
   startRealtimeStreams();
 
   if(hasLocalContinuity){
-    knownOrderMonths.add(month);loadedOrderMonths.add(month);saveLoadedMonthsState();
-    // v97: recupera una sola vez los pedidos modificados desde el último watermark.
-    await catchUpOrdersDeltaOnce();
-    return;
+    const recovered=await catchUpOrdersDeltaOnce();
+    if(recovered!==null){
+      // Do not mark a cache as authoritative on a failed delta or a count mismatch.
+      try{const check=await validateMonthCheap(month);if(check.match){
+        deltaConfirmed130=true;knownOrderMonths.add(month);validatedOrderMonths.add(month);confirmedSessionMonths.add(month);saveLoadedMonthsState();
+        ordersListenerMode='streams';markReconciled();firebaseServerLive=true;setOrdersSourceState('server');renderAll();return;
+      }}catch(e){console.warn('Validación inicial del mes',e)}
+    }
   }
 
   // PC nueva / mes actual ausente: seed completo una sola vez.
   ordersListenerMode='month-seed';
   try{
-    await loadOrdersMonthOnce(month,{force:true,advanceWatermark:true});
+    await loadOrdersMonthOnce(month,{force:true,advanceWatermark:!hasLocalContinuity});
     validatedOrderMonths.add(month);markReconciled();firebaseServerLive=true;
     ordersListenerMode='streams';setOrdersSourceState('server');
     setCloudStatus(`Firebase: ${monthName(month)} EN VIVO · ${liveTime()}`);renderAll();
@@ -2119,7 +2142,7 @@ function setupCloudListeners({legacyOrders=false}={}){
   // v83: cada apertura valida primero SOLO EL CONTEO del mes. Nunca confiamos
   // únicamente en una marca local heredada. Si el total coincide, entra a delta
   // sin descargar el mes; si difiere, solo esa PC hace conciliación completa.
-  startFullOrdersSeed({legacyOrders});
+  initialOrdersPending130=true;initialOrdersTask130=startFullOrdersSeed({legacyOrders}).finally(()=>{initialOrdersPending130=false;initialOrdersTask130=null;});
 
   if(syncSignalUnsub)try{syncSignalUnsub()}catch(e){}
   syncSignalUnsub=fsDB.collection(FB.sync).doc('state').onSnapshot({includeMetadataChanges:true},doc=>{
@@ -2189,7 +2212,7 @@ async function initFirebase(){
     // Si la red tarda, reintentamos transporte; la pantalla sigue bloqueada hasta
     // que un stream real confirme servidor.
     setTimeout(async()=>{
-      if(firebaseServerLive)return;
+      if(firebaseServerLive||initialOrdersPending130)return;
       try{
         await fsDB.disableNetwork();
         await new Promise(r=>setTimeout(r,350));
@@ -2556,10 +2579,11 @@ async function commitImportOps(kind,ops,onProgress,batchSize){
   if(onProgress)onProgress({phase:'write',done,total:ops.length});
   setCloudStatus(`Firebase: validando y guardando ${done}/${ops.length} · ${kind}`,'saving');
   const actual=await fsDB.runTransaction(async tx=>{
-   if(activeImportToken113){if(importLeaseError113)throw importLeaseError113;const lease=await tx.get(fsDB.collection(FB.sync).doc('import_lock_v105'));if(!lease.exists||lease.data().token!==activeImportToken113||Number(lease.data().until)<=Date.now())throw Error('Bloqueo de carga vencido o perdido. Reintenta la base.');}
-   const docs=await Promise.all(chunk.map(op=>tx.get(fsDB.collection(op.collection).doc(safeDocId(op.key)))));
+   perfAdd130('transactionAttempts');
+   if(activeImportToken113){if(importLeaseError113)throw importLeaseError113;perfAdd130('transactionReads');const lease=await tx.get(fsDB.collection(FB.sync).doc('import_lock_v105'));if(!lease.exists||lease.data().token!==activeImportToken113||Number(lease.data().until)<=Date.now())throw Error('Bloqueo de carga vencido o perdido. Reintenta la base.');}
+   perfAdd130('transactionReads',chunk.length);const docs=await Promise.all(chunk.map(op=>tx.get(fsDB.collection(op.collection).doc(safeDocId(op.key)))));
    const months=new Set();for(let j=0;j<chunk.length;j++){if(chunk[j].collection!==FB.orders)continue;const d=docs[j].exists?stripWriteGuard(docs[j].data()):chunk[j].data;for(const m of [monthKey(d.fechaGuia),monthKey(chunk[j].data.fechaGuia)])if(m)months.add(m)}
-   const closed=new Set();await Promise.all([...months].map(async m=>{const d=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(m)));if(d.exists&&snapshotClosesMonth(m,stripWriteGuard(d.data())))closed.add(m)}));
+   const closed=new Set();perfAdd130('transactionReads',months.size);await Promise.all([...months].map(async m=>{const d=await tx.get(fsDB.collection(FB.snapshots).doc(safeDocId(m)));if(d.exists&&snapshotClosesMonth(m,stripWriteGuard(d.data())))closed.add(m)}));
    const results=[];
    for(let j=0;j<chunk.length;j++){const op=chunk[j],doc=docs[j];let old=doc.exists?stripWriteGuard(doc.data()):null; if(op.collection===FB.orders&&kind==='oriflame'&&old?._deleted===true&&old._oriflameDateErase===true&&!closed.has(monthKey(old.fechaGuia)))old=null;
     if(op.collection===FB.orders){
@@ -2570,6 +2594,7 @@ async function commitImportOps(kind,ops,onProgress,batchSize){
     }else if(op.collection===FB.contacts){const next=kind==='recovery'&&old?mapPayload('contacts',op.key,old):mapPayload('contacts',op.key,op.data),changed=!old||cleanPhone(old.phone)!==next.phone;if(changed)tx.set(doc.ref,guardedData(next),{merge:false});results.push({op,data:next,changed});}else if(op.collection===FB.snapshots){const next=old||op.data;if(!old)tx.set(doc.ref,guardedData(next),{merge:false});results.push({op,data:next,changed:!old})}
    }return results;
   });
+  if(kind==='oriflame'&&activeImportToken113){for(const r of actual){if(r.op.collection===FB.orders)oriflameReceipts130.set(r.op.key,{token:activeImportToken113,data:r.data?JSON.parse(JSON.stringify(r.data)):null});}}
   for(const r of actual){const g=r.op.key;if(r.op.collection===FB.orders){if(!r.data){delete db.orders[g];delete cloudFP.orders[g]}else{db.orders[g]=r.data;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,r.data));committed.push(g)}}else if(r.op.collection===FB.contacts){db.contacts[g]=r.data;cloudFP.contacts[g]=stableJSON(r.data)}else if(r.op.collection===FB.snapshots){db.snapshots[g]=r.data;cloudFP.snapshots[g]=stableJSON(mapPayload('snapshots',g,r.data))}}
   // Send each confirmed chunk even if a later chunk fails; keep existing live-event / packet format.
   const send=actual.filter(r=>r.op.collection===FB.orders&&r.data&&r.changed).map(r=>r.op.key);if(send.length){setCloudStatus(`Firebase: distribuyendo ${done+chunk.length}/${ops.length} · ${kind}`,'saving');if(onProgress)onProgress({phase:'signal',done:done+chunk.length,total:ops.length});await publishOrderDistribution(kind,send,[]);}if(kind==='servi')clearServiPending(actual.filter(r=>r.op.collection===FB.orders).map(r=>r.op.key),[]);const q=importQueue(kind);for(const r of actual){if(r.op.collection===FB.orders)q.orders=q.orders.filter(g=>g!==r.op.key);if(r.op.collection===FB.contacts)q.contacts=q.contacts.filter(g=>g!==r.op.key)}
@@ -2699,6 +2724,7 @@ async function prepareTcOrdersFromFirebase(rows){
  const guides=[...new Set(rr.map(r=>String(getObjValue(r,['WAYBILL_NUMBER','GUIA','NO GUIA','NO_GUIA'])).trim()).filter(Boolean))];
  const now=Date.now();for(const [g,t] of tcAbsent113)if(t<=now)tcAbsent113.delete(g);
  const missing=guides.filter(g=>!db.orders[g]&&!tcAbsent113.has(g));
+ perfAdd130('tcCachedMisses',guides.filter(g=>!db.orders[g]&&tcAbsent113.has(g)).length);
  showResult('resTc',`TCIII: ${guides.length} guías únicas · ${missing.length} búsquedas remotas necesarias`);
  const remote=await getCloudDocsByKeys(FB.orders,missing,'guia',true);let loaded=0;
  for(const g of missing)if(!remote[g])tcAbsent113.set(g,Date.now()+120000);
@@ -3269,12 +3295,12 @@ $('sidebarToggle').addEventListener('click',()=>setSidebarCollapsed(!$('appRoot'
 setSidebarCollapsed(localStorage.getItem(SIDEBAR_STATE_KEY)==='1');
 window.addEventListener('resize',()=>{if($('pedidos')?.classList.contains('active'))syncOrdersHScroll()});
 // Navegación
-document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',async()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));$(b.dataset.page).classList.add('active');if(b.dataset.page==='pedidos'){const m=$('pMonth')?.value||openMonths()[0]||calendarMonth(0);await switchOrdersMonth(m,{forceServer:!confirmedSessionMonths.has(m)});ensureClaimFilterOptions()}else if(b.dataset.page==='infobip'){await ensureInfobipMonthReady($('iMonth')?.value);ensureInfoOwnerOptions();renderInfo()}else if(b.dataset.page==='config'){renderConfig()}else if(b.dataset.page==='dashboard'){await loadAuxCollectionOnce('snapshots');ensureMonthSelects();setTimeout(renderDashboard,20)}}));
+document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',async()=>{document.querySelectorAll('.nav button').forEach(x=>x.classList.remove('active'));b.classList.add('active');document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));$(b.dataset.page).classList.add('active');if(b.dataset.page==='pedidos'){const m=$('pMonth')?.value||openMonths()[0]||calendarMonth(0);await switchOrdersMonth(m);ensureClaimFilterOptions()}else if(b.dataset.page==='infobip'){await ensureInfobipMonthReady($('iMonth')?.value);ensureInfoOwnerOptions();renderInfo()}else if(b.dataset.page==='config'){renderConfig()}else if(b.dataset.page==='dashboard'){await loadAuxCollectionOnce('snapshots');ensureMonthSelects();setTimeout(renderDashboard,20)}}));
 document.querySelectorAll('[data-paste]').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('[data-paste]').forEach(x=>x.classList.remove('active'));b.classList.add('active');['normal','servi','tc'].forEach(k=>$('paste-'+k).style.display=b.dataset.paste===k?'block':'none')}));
 // Pedidos
 $('ownerTabs').addEventListener('click',e=>{const b=e.target.closest('[data-owner]');if(!b)return;activeOwner=b.dataset.owner;renderOrders(true)});
 $('refreshOrders116').addEventListener('click',async()=>{const b=$('refreshOrders116'),m=$('pMonth').value;if(!m)return; b.disabled=true;try{if(await switchOrdersMonth(m,{forceServer:true}))toast('Mes actualizado desde Firebase')}finally{b.disabled=false}});
-$('pMonth').addEventListener('change',async()=>{const m=$('pMonth').value;await switchOrdersMonth(m,{forceServer:!confirmedSessionMonths.has(m)})});
+$('pMonth').addEventListener('change',async()=>{const m=$('pMonth').value;await switchOrdersMonth(m)});
 ['pDate','pProvince','pChannel','pStatus','pClaim'].forEach(id=>$(id).addEventListener('change',()=>renderOrders(true)));
 $('pServiStatus').addEventListener('input',debounceOrdersRender);
 $('bulkClaimToggle').addEventListener('click',()=>setBulkClaimMode(!bulkClaimMode));
@@ -3513,11 +3539,14 @@ $('processTc').addEventListener('click',()=>withImportLease(async()=>{
 async function verifyOriflameLoad116(r,progress=()=>{}){
  const guides=r.acceptedGuides||[];
  if(!guides.length)throw Error('No hay guías Oriflame válidas para guardar. Omitidas: '+r.skipped+' · Otros couriers: '+r.nonServi+'. Revisa fechas y meses cerrados.');
- progress('Comprobando '+guides.length+' guías en Firebase…');
  const expected=new Map(guides.map(g=>[g,db.orders[g]?.fechaGuia||'']));
- const remote=await getCloudDocsByKeys(FB.orders,guides,'guia',true);
+ const covered=new Map();
+ for(const g of guides){const receipt=oriflameReceipts130.get(g),d=receipt?.data,local=db.orders[g];if(activeImportToken113&&receipt?.token===activeImportToken113&&d&&local&&orderWritable(d)&&d.fechaGuia===expected.get(g)&&stableJSON(d)===stableJSON(local))covered.set(g,d);}
+ const pending=guides.filter(g=>!covered.has(g));perfAdd130('avoidedOriflame',covered.size);
+ progress('Comprobando '+pending.length+' guías pendientes en Firebase · '+covered.size+' confirmadas…');
+ const remote=await getCloudDocsByKeys(FB.orders,pending,'guia',true);
  const missing=[],months=new Set();let confirmed=0;
- for(const g of guides){const d=remote[g];if(!d||!orderWritable(d)||d.fechaGuia!==expected.get(g)){missing.push(g);continue;}confirmed++;db.orders[g]=d;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,d));const m=orderMonthKey(d);if(m){months.add(m);knownOrderMonths.add(m);}}
+ for(const g of guides){const d=covered.get(g)||remote[g];if(!d||!orderWritable(d)||d.fechaGuia!==expected.get(g)){missing.push(g);continue;}confirmed++;const current=db.orders[g];if(!current||Number(d._syncAt||0)>=Number(current._syncAt||0)){db.orders[g]=d;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,d));}const m=orderMonthKey(d);if(m){months.add(m);knownOrderMonths.add(m);}}
  localCache();renderAll();scheduleCloudRender();
  r.confirmed116=confirmed;r.missing116=missing.length;r.months116=[...months].sort();
  if(missing.length)throw Error('Firebase confirmó '+confirmed+' de '+guides.length+' guías. '+missing.length+' no coinciden o no están activas. Ejemplos: '+missing.slice(0,5).join(', ')+'. Conserva el archivo.');
@@ -3597,7 +3626,7 @@ async function withImportLease(job){
 }
 async function runImportLeaseV112(job){
  if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso en esta pestaña');return}
- importInProgress=true;pendingImportNotice=null;setCloudStatus('Firebase: autorizando carga…','saving');
+ importInProgress=true;oriflameReceipts130.clear();pendingImportNotice=null;setCloudStatus('Firebase: autorizando carga…','saving');
  const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false,releaseError=null,approvedToken='',heartbeat=null,renewing=null;
  const acquire=()=>fsDB.runTransaction(async tx=>{
   const d=await tx.get(ref),v=d.exists?stripWriteGuard(d.data()):{};
@@ -3635,7 +3664,7 @@ async function runImportLeaseV112(job){
     catch(e){releaseError=e;console.warn('Liberación de carga',e);if(attempt<2)await new Promise(r=>setTimeout(r,500*(attempt+1)));}
    }
   }
-  importInProgress=false;
+  importInProgress=false;oriflameReceipts130.clear();
   const notice=pendingImportNotice;pendingImportNotice=null;
   if(releaseError)setCloudStatus('Firebase: liberación pendiente; se reintentará al cargar','error');
   if(notice){if(releaseError){const result=$(notice[3]);if(result)result.append(document.createTextNode(' · Aviso: no se confirmó la liberación del bloqueo. La próxima carga de esta sesión intentará recuperarlo automáticamente.'));}notifyBaseLoad(...notice);}
@@ -3644,7 +3673,7 @@ async function runImportLeaseV112(job){
 }
 async function requireImportReady(){if(!firebaseReady||!fsDB)throw Error('Firebase no conectado');if(!closuresReady){const snap=await fsDB.collection(FB.snapshots).get({source:'server'});snap.forEach(acceptClosureDoc);closuresReady=true;purgeClosedLocal()}if(closingBusy)throw Error('Cierre en curso');}
 async function prepareOriflameImport(rows,onProgress=()=>{}){
- await requireImportReady();onProgress('Validando fechas y guías…');
+ tcAbsent113.clear();await requireImportReady();onProgress('Validando fechas y guías…');
  const mode=detectOriflameDateMode(rows),missing=new Set(),dates=new Set(),seen=new Map();let invalid=0;
  for(const r of rows){const courier=N(getObjValue(r,['COURIER']));if(courier&&!courier.includes('SERVIENTREGA'))continue;const g=String(getObjValue(r,['NO GUIA','NO_GUIA','GUIA','WAYBILL_NUMBER'])).trim();if(!g)continue;const dt=isoOriflameDate(oriflameRawDate(r),mode);if(!dt){invalid++;continue}dates.add(dt);if(seen.has(g)&&seen.get(g)!==stableJSON(r))throw Error('Guía duplicada con datos distintos: '+g);seen.set(g,stableJSON(r));if(!isMonthExplicitlyClosed(monthKey(dt))&&!db.orders[g])missing.add(g);}
  if(invalid)throw Error('Base rechazada: '+invalid+' guías con fecha inválida o vacía. Corrige el archivo antes de cargar.');
@@ -3938,7 +3967,7 @@ async function fetchPublishedBuild(){
 }
 async function checkPublishedBuild(){
   const bs=$('buildStatus');if(bs)bs.textContent=APP_BUILD.split('.')[0];
-  if(staleBuildLocked||Date.now()-lastPublishedBuildCheck<60000)return;
+  if(staleBuildLocked||importInProgress||closingBusy||Date.now()-lastPublishedBuildCheck<60000)return;
   lastPublishedBuildCheck=Date.now();
   try{
     const remote=await fetchPublishedBuild();
@@ -3951,7 +3980,7 @@ setInterval(checkPublishedBuild,300000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkPublishedBuild()});
 renderAll();
 window.addEventListener('online',()=>{if(staleBuildLocked)return;setCloudStatus('Firebase: reconectando...','saving');try{fsDB?.enableNetwork?.()}catch(e){};if(!fsDB)initFirebase();else if(firebaseReady)retryOrderStreams()});
-window.addEventListener('offline',()=>{firebaseServerLive=false;setCloudStatus('Firebase: sin internet','error')});
+window.addEventListener('offline',()=>{confirmedSessionMonths.clear();deltaConfirmed130=false;tcAbsent113.clear();firebaseServerLive=false;setCloudStatus('Firebase: sin internet','error')});
 initFirebase();
 
 $('eraseOriflameDateRun').addEventListener('click',()=>withImportLease(async()=>{
@@ -4031,7 +4060,12 @@ function matched(o){return rules.filter(r=>N(r.status)&&N(o.status).startsWith(N
 function noteKey(o,r){return String(o.guia)+'|'+r.id}
 function state(o,r){return notes[noteKey(o,r)]||{state:'pending'}}
 function phone(o){return whatsappECNumber(socioDataForGuide(o).celular||'')}
-function refreshSubs(){if(!online()||pendingLoad)return;const m=E('iMonth').value;if(!rulesUnsub){pendingLoad=true;rulesUnsub=cref().onSnapshot({includeMetadataChanges:true},d=>{if(d.metadata.fromCache||d.metadata.hasPendingWrites)return;pendingLoad=false;const x=d.data()||{};rules=Array.isArray(x.rules)?x.rules:defaults;ruleRevision=Number(x.revision)||0;rulesReady=true;render()},e=>{pendingLoad=false;rulesReady=false;rulesUnsub=null;E('commNotice').textContent='No se pudieron leer las reglas: '+e.message});pendingLoad=false}
+let commIdle130=null;
+function stopComm130(){if(ruleBusy||noteBusy||E('commRulesModal').style.display==='flex')return;for(const u of [rulesUnsub,monthUnsub])if(u)try{u()}catch(e){}rulesUnsub=monthUnsub=null;monthKeyLive='';rulesReady=notesReady=false;pendingLoad=false;}
+function commLifecycle130(){clearTimeout(commIdle130);if(activePageId()==='infobip'&&E('commView').style.display!=='none')return;commIdle130=setTimeout(()=>{if(activePageId()!=='infobip'||E('commView').style.display==='none')stopComm130()},60000);}
+document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',commLifecycle130));
+E('infoTab').addEventListener('click',()=>setTimeout(commLifecycle130,0));E('commTab').addEventListener('click',()=>clearTimeout(commIdle130));
+function refreshSubs(){clearTimeout(commIdle130);if(!online()||pendingLoad)return;const m=E('iMonth').value;if(!rulesUnsub){pendingLoad=true;rulesUnsub=cref().onSnapshot({includeMetadataChanges:true},d=>{if(d.metadata.fromCache||d.metadata.hasPendingWrites)return;pendingLoad=false;const x=d.data()||{};rules=Array.isArray(x.rules)?x.rules:defaults;ruleRevision=Number(x.revision)||0;rulesReady=true;render()},e=>{pendingLoad=false;rulesReady=false;rulesUnsub=null;E('commNotice').textContent='No se pudieron leer las reglas: '+e.message});pendingLoad=false}
 if(m!==monthKeyLive){if(monthUnsub)monthUnsub();monthUnsub=null;monthKeyLive=m;notes={};notesReady=false;if(m)monthUnsub=nref(m).onSnapshot({includeMetadataChanges:true},d=>{if(m!==monthKeyLive||d.metadata.fromCache||d.metadata.hasPendingWrites)return;notes=d.data()?.entries||{};notesReady=true;render()},e=>{notesReady=false;E('commNotice').textContent='No se pudo leer el seguimiento: '+e.message})}}
 function rows(){const m=E('iMonth').value,d=E('iDate').value,own=E('iOwner').value,c=E('iChannel').value,q=N(E('commSearch').value);return Object.values(db.orders||{}).filter(o=>m&&orderWritable(o)&&!isDelivered(o)&&orderMonthKey(o)===m&&(!d||o.fechaGuia===d)&&(!own||o.responsable===own)&&(!c||o.canal===c)&&(!q||orderSearchText(o).includes(q)||N(o.status).includes(q))).map(o=>({o,r:matched(o)})).filter(x=>x.r).sort((a,b)=>String(a.o.fechaGuia||'9999').localeCompare(String(b.o.fechaGuia||'9999')))}
 function render(){if(activePageId()!=='infobip'||E('commView').style.display==='none')return;refreshSubs();const all=rows(),old=E('commReason').value;E('commReason').replaceChildren(new Option('Todos los motivos',''),...rules.map(r=>new Option(r.name,r.id)));if(rules.some(r=>r.id===old))E('commReason').value=old;const reason=E('commReason').value,base=all.filter(x=>!reason||x.r.id===reason),get=x=>state(x.o,x.r).state;const counts=[['pending','Por notificar',base.filter(x=>get(x)==='pending'||get(x)==='retry').length],['sent','Notificados',base.filter(x=>get(x)==='sent').length],['retry','Recontactar',base.filter(x=>get(x)==='retry').length],['missing','Sin celular',base.filter(x=>!phone(x.o)).length]];E('commSummary').innerHTML=counts.map(([k,t,n])=>`<button class="comm-stat" data-comm-filter="${k}"><b>${notesReady&&rulesReady?n:'—'}</b><small>${t}</small></button>`).join('');const filter=E('commState').value;const visible=base.filter(x=>filter==='all'||(filter==='pending'&&['pending','retry'].includes(get(x)))||(filter==='missing'&&!phone(x.o))||get(x)===filter);E('commNotice').textContent=rulesReady&&notesReady?'Solo pedidos no entregados con status asociado · ordenados por fecha de guía · confirma el envío después de enviarlo.':'Seguimiento sin confirmar en Firebase. No se habilita la notificación hasta sincronizar.';E('commTable').innerHTML='<thead><tr>'+['SLA','GUÍA','FECHA GUÍA','SOCIO','CELULAR','PROVINCIA','RESPONSABLE','STATUS SERVIENTREGA','MOTIVO','NOTIFICACIÓN','ÚLTIMA NOTIFICACIÓN','ACCIÓN'].map(t=>'<th>'+t+'</th>').join('')+'</tr></thead><tbody>'+visible.slice(0,limit).map(({o,r})=>{const sd=socioDataForGuide(o),n=state(o,r),valid=phone(o),locked=!notesReady||!rulesReady||noteBusy;return `<tr><td>${slaBadge(o)}</td><td>${esc(o.guia)}</td><td>${esc(displayDate(o.fechaGuia))}</td><td>${esc(sd.nombre||(!isOffice(o)?o.destinatarioOrigen||o.destinatario:'')||'Sin nombre')}<br><small>${esc(sd.socio)}</small></td><td>${esc(sd.celular||'Sin celular')}</td><td>${esc(o.provincia)}</td><td>${esc(o.responsable)}</td><td>${esc(o.status)}</td><td>${esc(r.name)}</td><td>${esc({pending:'Pendiente',sent:'Notificado',retry:'Recontactar'}[n.state]||'Pendiente')}</td><td>${esc(n.at?new Date(n.at).toLocaleString('es-EC',{timeZone:'America/Guayaquil'}):'—')}</td><td><button class="btn btn-green" data-comm-wa="${esc(o.guia)}" ${valid&&!locked?'':'disabled'}>WhatsApp</button> <button class="btn" data-comm-note="${esc(o.guia)}" data-next="${n.state==='sent'?'retry':'sent'}" ${locked||(!valid&&n.state!=='sent')?'disabled':''}>${n.state==='sent'?'Recontactar':'Confirmar envío'}</button></td></tr>`}).join('')+'</tbody>';E('commCount').textContent=visible.length+' pedidos · '+Math.min(limit,visible.length)+' visibles';E('commMore').style.display=visible.length>limit?'':'none'}
