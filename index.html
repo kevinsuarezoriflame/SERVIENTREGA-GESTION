@@ -12,6 +12,7 @@
 <script src="https://code.highcharts.com/mapdata/countries/ec/ec-all.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.18.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/12.18.0/firebase-auth-compat.js"></script>
 <style>
 :root{
  --sv:#00A651;--sv2:#008A43;--sv3:#006F36;--mint:#DDF3E8;--mint2:#F1FAF6;--deep:#075D3C;
@@ -400,6 +401,12 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
         <textarea id="txtServi" placeholder="Pega aquí la base de Servientrega"></textarea>
         <div class="paste-actions"><button class="btn btn-green" id="processServi">Actualizar status</button></div>
         <div class="result-box" id="resServi"></div>
+<div style="margin:12px 0;padding:10px 13px;background:#edf7f2;border:1px solid #cde5d8;border-radius:9px;font-size:13px">
+<strong style="color:#17675b">Publicación automática · Distribución</strong>
+<div id="dpStatus" role="status" aria-live="polite" style="margin:5px 0">Se activa al confirmar la última base (Servientrega).</div>
+<div id="dpUid" hidden style="font-size:12px;overflow-wrap:anywhere;user-select:all"></div>
+<button type="button" class="btn btn-outline" id="dpRetry">Reintentar publicación confirmada / vincular equipo</button>
+</div>
       </div>
       <div id="paste-tc" style="display:none">
         <h3>Total Control</h3>
@@ -718,7 +725,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v130.20261212.1';
+const APP_BUILD='v131.20261218.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -2573,12 +2580,199 @@ function mergeImportedOrder(kind,remote,op){
  if(stableJSON(out)===stableJSON(remote))return remote;
  return {...out,_syncClient:CLIENT_ID,_syncAt:Date.now()};
 }
+// Piloto Distribución: cola de proyecciones reducidas, no bases auxiliares.
+// Cada paquete queda confirmado atómicamente junto con sus pedidos canónicos.
+const DP_CONFIG={apiKey:'AIzaSyDczABAPZMgxEothKSfeXMBPbQ9IkmVwQo',authDomain:'distribucion-b0ee1.firebaseapp.com',projectId:'distribucion-b0ee1',storageBucket:'distribucion-b0ee1.firebasestorage.app',messagingSenderId:'778400383934',appId:'1:778400383934:web:9192b990afcb338ba06fef'};
+const DP_LIMIT=3000;
+let dpDestination=null;
+const dpOutbox=()=>fsDB.collection(FB.sync).doc('portal_delta_v1').collection('paquetes');
+const dpState=()=>fsDB.collection(FB.sync).doc('portal_delta_v1');
+const dpFV=()=>firebase.firestore.FieldValue;
+function dpStable(v){if(Array.isArray(v))return '['+v.map(dpStable).join(',')+']';if(v&&typeof v==='object')return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+dpStable(v[k])).join(',')+'}';return JSON.stringify(v)}
+const dpSame=(a,b)=>dpStable(a)===dpStable(b);
+const dpProjection=(()=>{
+ function urbanoTrackingNumber(value){const v=String(value??'').trim().toUpperCase().replace(/\.0+$/,'');const m=v.match(/^(?:FLA)?(419000\d{1,24})$/);return m?m[1]:''}
+function compactMemberName(value){const parts=String(value??'').trim().replace(/\s+/g,' ').split(' ').filter(Boolean);if(parts.length<=2)return parts.join(' ');return [parts[0],parts.at(-1)].join(' ')}
+function shipmentTrackingGuide(p){if(p.courier!=='urbano')return String(p.trackingGuide||p.guide||'').trim();return urbanoTrackingNumber(p.trackingGuide)||urbanoTrackingNumber(p.guide)}
+function statusText(value){const raw=typeof value==='string'?value.trim().replace(/\s+/g,' '):'';if(!raw)return '';const key=raw.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();const patterns=[
+ /^REPORTADO ENTREGADO EN AGENCIA/,/^REPORTADO ENTREGADO EN APP/,/^REPORTADO ENTREGADO/,/^CERTIFICACION DE PRUEBA DE ENTREGA/,/^ENTREGA DIGITALIZADA/,/^DEVOLUCION\s*\/\s*ENTREGA/,/^NO ENTREGADO/,/^NO ENTREGADA/,/^ENTREGA (?:EXITOSA|EFECTIVA|REALIZADA|CONFIRMADA|COMPLETADA|FINALIZADA)/,/^RECIBIDO POR (?:CLIENTE|DESTINATARIO)/,/^DISPONIBLE EN AGENCIA/,/^RECIBIDO EN AGENCIA/,/^ARRIBO A AGENCIA/,/^INGRESANDO EN AGENCIA/,/^ENTREGADO EN (?:AGENCIA|OFICINA|ENLACE)/,/^ENTREGAD[OA]/,/^CON NOVEDAD/,/^NOVEDAD/,/^DEVOLUCION/,/^DEVUELT[OA]/,/^RETORNO/,/^RECHAZAD[OA]/,/^DIRECCION INCORRECTA/,/^VISITAD[OA]/,/^PENDIENTE DE (?:ENTREGA|RETIRO|RECOLECCION)/,/^PENDIENTE/,/^POR RECOLECTAR/,/^SOLICITUD DE SERVICIO/,/^EN BODEGA/,/^DESPACHADO A DESTINO/,/^ARRIBADO EN DESTINO/,/^SALIO (?:A RUTA|PARA ENTREGA)/,/^ZONA DE ENTREGA/,/^EN RUTA(?: DE ENTREGA)?/,/^EN DISTRIBUCION/,/^EN TRANSITO/,/^EMBARCANDO/,/^EN OPERATIVO/,/^OPERATIVO/,/^RECOLECTAD[OA]/,/^DESPACHAD[OA]/,/^EN PROCESO/,/^RECIBID[OA]/,/^EN AGENCIA/];
+ for(const re of patterns){const m=key.match(re);if(m&&(!key[m[0].length]||/[^A-Z0-9]/.test(key[m[0].length])))return raw.slice(0,m[0].length)}return 'Estado no clasificado';}
+const txt=v=>String(v??'').trim(), norm=v=>txt(v).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase(), code=v=>/^\d{5,15}$/.test(txt(v).replace(/\.0$/,''))?txt(v).replace(/\.0$/,''):'';
+function sourceMemberName(c,o){const fields=c==='servientrega'?['nombreSocio','tcNombreSocio','socioNombre','memberName']:c==='laar'?['nombreSocio','memberName']:['memberName','nombreSocio'];for(const k of fields){const v=typeof o[k]==='string'?o[k].trim():'';if(v)return compactMemberName(v.slice(0,120));}return ''}
+function day(v){let s=txt(v),m;if(v?.toDate)v=v.toDate();if(v instanceof Date&&!isNaN(v))return v.toISOString().slice(0,10);if((m=s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/)))return m[1]+'-'+m[2].padStart(2,'0')+'-'+m[3].padStart(2,'0');if((m=s.match(/^(\d{1,2})[\/\.\-](\d{1,2})[\/\.\-](\d{4})/)))return m[3]+'-'+m[2].padStart(2,'0')+'-'+m[1].padStart(2,'0');if(/^\d+(\.\d+)?$/.test(s)&&+s>30000&&+s<90000)return new Date(Date.UTC(1899,11,30)+Math.floor(+s)*86400000).toISOString().slice(0,10);return ''}
+function normalize(c,o,closed=new Set()){
+ if(!o||o._deleted||o._active===false||o._testSync||o.archived||o._archived===true)return null;
+ const u=c==='urbano',g=txt(u?o.guide:o.guia),dist=txt(u?o.codDist:o.codDistr).replace(/\.0$/,''),rec=txt(u?o.recipient:(o.destinatarioOrigen||o.destinatario)),n=Number(dist),ch=norm(u?o.channel:o.canal),date=day(u?o.guideDate:o.fechaGuia),month=date.slice(0,7)||(/^\d{4}-\d{2}$/.test(txt(o.mes))?txt(o.mes):'');
+ if(!g||!month||closed.has(month))return null;
+ const officeName=/OF\.?\s*(SERVIENTREGA|LAAR|URBANO)|OFICINA|AGENCIA|CENTRO DE SERVICIO|SERVICE CENTRE/.test(norm(rec));
+ const agencyCode=(n>=500&&n<=599)||(n>=5000&&n<=5999)||(c!=='servientrega'&&n>=9000&&n<=9100)||(c==='laar'&&n>=800&&n<=899&&officeName);
+ const route=['HD','PUP','SPO'].includes(ch)?ch:(n>=600&&n<=799)?'SPO':(agencyCode||officeName)?'PUP':'HD';
+ const pickup=route!=='HD';
+ let member=code(o.socio)||code(o.tcSocio);if(!member&&route==='HD'&&dist.length>=5)member=code(dist);if(!member)return null;
+ // LAAR's authoritative nested value takes precedence over stale root fields.
+ let rawStatus=c==='laar'?(o.laarActual&&Object.prototype.hasOwnProperty.call(o.laarActual,'estadoLaar')?o.laarActual.estadoLaar:o.estadoLaar):o.status;
+ // Urbano shows ENTREGADO in its operational view when status is empty but a delivery date exists.
+ // Reuse the already-read source record; do not query or publish the delivery date.
+ if(u&&!txt(rawStatus)){
+  const delivery=day(o.deliveryDate),parsed=delivery?new Date(delivery+'T00:00:00Z'):null;
+  if(parsed&&!isNaN(parsed.getTime())&&parsed.toISOString().slice(0,10)===delivery)rawStatus='Entregado';
+ }
+ const memberName=sourceMemberName(c,o),urbanNumber=u?(urbanoTrackingNumber(o.wyb)||urbanoTrackingNumber(o.guide)):'';
+ // Do not publish free-form comments or recipient names. Only recognized agency-like labels.
+ return {member,entry:{courier:c,status:statusText(rawStatus),guide:g.slice(0,80),trackingGuide:u?urbanNumber:g.slice(0,80),...(u?{trackingGuideVerified:!!urbanNumber}:{}),order:txt(u?o.order:c==='laar'?o.pedido:o.numeroOrden).slice(0,60),date,month,pickup,route,agency:route==='PUP'&&officeName?rec.slice(0,160):'',...(memberName?{memberName}:{}),...(c==='servientrega'?{responsable:typeof o.responsable==='string'?o.responsable.trim().slice(0,80):''}:{})}};
+}
+
+ return o=>normalize('servientrega',o);
+})();
+function dpJournalEvent(id,old,next){
+ const from=dpProjection(old),to=dpProjection(next);
+ if(dpSame(from,to))return null;
+ return {id:String(id),from,to};
+}
+function dpPacket(tx,ref,events){
+ if(events.length)tx.set(ref,{...guardedData({version:1,events}),pendingAt:dpFV().serverTimestamp()});
+}
+function dpEntryKey(id,p){
+ const bytes=new TextEncoder().encode(id+'|'+p.guide+'|'+p.order);
+ return 'g'+Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+}
+const dpIdentity=(a,b)=>a&&b&&a.courier==='servientrega'&&b.courier==='servientrega'&&String(a.guide)===String(b.guide)&&String(a.order||'')===String(b.order||'');
+function dpValidProjection(p){
+ if(p===null)return true;
+ if(!p||!/^\d{5,15}$/.test(p.member)||!p.entry||typeof p.entry!=='object')return false;
+ const e=p.entry,allowed=['courier','status','guide','trackingGuide','order','date','month','pickup','route','agency','memberName','responsable'];
+ if(Object.keys(e).some(k=>!allowed.includes(k)))return false;
+ if(e.courier!=='servientrega'||!['HD','PUP','SPO'].includes(e.route)||e.pickup!==(e.route!=='HD'))return false;
+ if(typeof e.guide!=='string'||!e.guide||e.guide.length>80||e.trackingGuide!==e.guide||typeof e.order!=='string'||e.order.length>60)return false;
+ if(typeof e.date!=='string'||e.date&&!/^\d{4}-\d{2}-\d{2}$/.test(e.date)||!/^\d{4}-\d{2}$/.test(e.month))return false;
+ if(e.date&&e.date.slice(0,7)!==e.month)return false;
+ if(typeof e.status!=='string'||e.status.length>100||typeof e.agency!=='string'||e.agency.length>160)return false;
+ if(e.memberName!==undefined&&(typeof e.memberName!=='string'||e.memberName.length>120))return false;
+ if(typeof e.responsable!=='string'||e.responsable.length>80)return false;
+ return true;
+}
+function dpMembers(events){return [...new Set(events.flatMap(e=>[e.from?.member,e.to?.member]).filter(Boolean))]}
+function dpApplyForMember(member,prior,events){
+ const entries={...prior};
+ for(const {id,from,to} of events){
+  if(from?.member===member&&(!to||to.member!==member||!dpIdentity(from.entry,to.entry))){
+   for(const [k,v] of Object.entries(entries))if(dpIdentity(v,from.entry))delete entries[k];
+  }
+  if(to?.member!==member)continue;
+  const p=to.entry;
+  const matches=Object.keys(entries).filter(k=>dpIdentity(entries[k],p));
+  if(!matches.length){entries[dpEntryKey(id,p)]=p;continue}
+  for(const k of matches){
+   const prev=entries[k],next={...prev,...p};
+   if(!p.status&&prev.status)next.status=prev.status;
+   entries[k]=next;
+  }
+ }
+ return entries;
+}
+// Connected members (ownership corrections) must be changed in the same transaction.
+// One original transaction has <=150 orders, hence <=300 members.
+async function dpPublishPacket(dest,events){
+ const members=dpMembers(events);
+ if(members.length>300)throw Error('Paquete excede el límite de seguridad.');
+ return dest.runTransaction(async tx=>{
+  dpCheckLease();
+  const refs=members.map(m=>dest.collection('portal_servientrega').doc(m));
+  const docs=await Promise.all(refs.map(ref=>tx.get(ref)));
+  let writes=0;
+  for(let i=0;i<members.length;i++){
+   const prior=docs[i].exists?(docs[i].data().entries||{}):{};
+   const entries=dpApplyForMember(members[i],prior,events);
+   if(dpSame(prior,entries))continue;
+   tx.set(refs[i],{entries,updatedAt:dpFV().serverTimestamp()});writes++;
+  }
+  return {reads:members.length,writes};
+ });
+}
+function dpCheckLease(){if(!activeImportToken113||importLeaseError113||staleBuildLocked)throw Error('La carga ya no está autorizada; publicación pendiente.')}
+function dpMessage(msg,uid=''){
+ const el=$('dpStatus'),code=$('dpUid');
+ if(el)el.textContent=msg;
+ if(code){code.hidden=!uid;code.textContent=uid?'UID para autorizar este equipo: '+uid:''}
+}
+async function dpConnect(){
+ if(!dpDestination){
+  const app=firebase.apps.find(a=>a.name==='distribucion-emisor-v1')||firebase.initializeApp(DP_CONFIG,'distribucion-emisor-v1');
+  dpDestination={auth:app.auth(),db:app.firestore()};
+ }
+ const a=dpDestination.auth;
+ await a.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+ await new Promise((resolve,reject)=>{const off=a.onAuthStateChanged(()=>{queueMicrotask(()=>off());resolve()},reject)});
+ if(!a.currentUser)await a.signInAnonymously();
+ if(!a.currentUser?.isAnonymous)throw Error('Identidad del emisor no válida.');
+ const uid=a.currentUser.uid;
+ try{await dpDestination.db.collection('portal_push_state').doc('servientrega').get({source:'server'});}
+ catch(e){dpMessage('Publicación pendiente. Autoriza este navegador en Firebase de Distribución y pulsa reintentar.',uid);throw e}
+ return dpDestination.db;
+}
+async function dpVerifyLease(){
+ dpCheckLease();
+ const lock=await fsDB.collection(FB.sync).doc('import_lock_v105').get({source:'server'});
+ if(!lock.exists||lock.data().token!==activeImportToken113||Number(lock.data().until)<=Date.now())throw Error('Bloqueo de carga perdido; reintenta la publicación.');
+}
+async function dpDrain(){
+ dpCheckLease();
+ const dest=await dpConnect();
+ const control=await dpState().get({source:'server'}),frontier=control.data()?.frontierAt;
+ if(!frontier){dpMessage('Equipo autorizado · todavía no hay una base courier final confirmada.');return}
+ let packets=0,reads=0,writes=0,paused=false;
+ while(true){
+  dpCheckLease();
+  const q=await dpOutbox().where('pendingAt','>',firebase.firestore.Timestamp.fromMillis(0)).where('pendingAt','<=',frontier).orderBy('pendingAt').limit(8).get({source:'server'});
+  if(q.empty)break;
+  for(const d of q.docs){
+   dpCheckLease();
+   const events=d.data().events;
+   if(!Array.isArray(events)||!events.length||d.data().version!==1)throw Error('Paquete de publicación no compatible. Se conservó el registro.');
+   if(events.some(e=>typeof e.id!=='string'||!e.id||e.id.length>240||(!e.from&&!e.to)||!dpValidProjection(e.from)||!dpValidProjection(e.to)))throw Error('Paquete inválido. No se publicó.');
+   if(reads+dpMembers(events).length>DP_LIMIT){paused=true;break;}
+   await dpVerifyLease();
+   const result=await dpPublishPacket(dest,events);
+   reads+=result.reads;writes+=result.writes;
+   // Acknowledge only after the destination has confirmed all changes. Retries are idempotent.
+   await d.ref.set({...guardedData({events:[],published:true}),pendingAt:null,publishedAt:dpFV().serverTimestamp()},{merge:true});
+   packets++;
+   dpMessage('Distribución · '+packets+' paquetes confirmados · '+writes+' socios actualizados.');
+  }
+  if(paused||q.size<8)break;
+ }
+ if(packets)await dest.collection('portal_push_state').doc('servientrega').set({lastSuccess:dpFV().serverTimestamp(),packets,members:writes,complete:!paused});
+ dpMessage(paused?'Distribución · pausa preventiva: '+writes+' cambios publicados. Los pendientes se conservan para el siguiente cierre o reintento.':packets?'Distribución actualizada · '+writes+' escrituras de socios · '+reads+' lecturas de publicación.':'Distribución · sin cambios pendientes. 0 escrituras de socios.');
+}
+async function dpFinalCourier(){
+ try{
+  dpCheckLease();
+  // Only a successful final courier import advances the publication frontier.
+  await fsDB.runTransaction(async tx=>{
+   dpCheckLease();
+   const lock=await tx.get(fsDB.collection(FB.sync).doc('import_lock_v105'));
+   if(!lock.exists||lock.data().token!==activeImportToken113||Number(lock.data().until)<=Date.now())throw Error('Bloqueo perdido, no se avanzó la publicación.');
+   tx.set(dpState(),{...guardedData({version:1}),frontierAt:dpFV().serverTimestamp()},{merge:true});
+  });
+  dpMessage('Publicando únicamente los cambios confirmados en Distribución…');
+  await dpDrain();
+ }catch(e){dpError(e)}
+}
+function dpError(e){
+ console.warn('Publicación Distribución pendiente',e);
+ const uid=dpDestination?.auth?.currentUser?.uid||'';
+ if(e?.code==='permission-denied')dpMessage('La carga original está confirmada. Distribución pendiente: autoriza este equipo y pulsa reintentar.',uid);
+ else dpMessage('Distribución pendiente · '+String(e?.message||e).slice(0,200)+'. La carga original no se revierte.',uid);
+}
+
 async function commitImportOps(kind,ops,onProgress,batchSize){
  let done=0;const committed=[];const size=Math.min(150,batchSize||150);
  for(let i=0;i<ops.length;i+=size){const chunk=ops.slice(i,i+size);
   if(onProgress)onProgress({phase:'write',done,total:ops.length});
   setCloudStatus(`Firebase: validando y guardando ${done}/${ops.length} · ${kind}`,'saving');
+  const portalPacket=dpOutbox().doc();
   const actual=await fsDB.runTransaction(async tx=>{
+   const portalEvents=[];
    perfAdd130('transactionAttempts');
    if(activeImportToken113){if(importLeaseError113)throw importLeaseError113;perfAdd130('transactionReads');const lease=await tx.get(fsDB.collection(FB.sync).doc('import_lock_v105'));if(!lease.exists||lease.data().token!==activeImportToken113||Number(lease.data().until)<=Date.now())throw Error('Bloqueo de carga vencido o perdido. Reintenta la base.');}
    perfAdd130('transactionReads',chunk.length);const docs=await Promise.all(chunk.map(op=>tx.get(fsDB.collection(op.collection).doc(safeDocId(op.key)))));
@@ -2590,9 +2784,9 @@ async function commitImportOps(kind,ops,onProgress,batchSize){
      if(closed.has(monthKey(op.data.fechaGuia))||(old&&(closed.has(monthKey(old.fechaGuia))||old._deleted||old._active===false))){results.push({op,data:null,changed:false});continue}
      if(!old&&kind!=='oriflame'&&kind!=='recovery'){results.push({op,data:null,changed:false});continue}
      const next=old?(kind==='recovery'?old:mergeImportedOrder(kind,old,op)):op.data;
-     const changed=!old||stableJSON(old)!==stableJSON(next);if(changed)tx.set(doc.ref,guardedData(next),{merge:false});results.push({op,data:next,changed});
+     const changed=!old||stableJSON(old)!==stableJSON(next);if(changed){tx.set(doc.ref,guardedData(next),{merge:false});const e=dpJournalEvent(doc.id,old,next);if(e)portalEvents.push(e)}results.push({op,data:next,changed});
     }else if(op.collection===FB.contacts){const next=kind==='recovery'&&old?mapPayload('contacts',op.key,old):mapPayload('contacts',op.key,op.data),changed=!old||cleanPhone(old.phone)!==next.phone;if(changed)tx.set(doc.ref,guardedData(next),{merge:false});results.push({op,data:next,changed});}else if(op.collection===FB.snapshots){const next=old||op.data;if(!old)tx.set(doc.ref,guardedData(next),{merge:false});results.push({op,data:next,changed:!old})}
-   }return results;
+   }dpPacket(tx,portalPacket,portalEvents);return results;
   });
   if(kind==='oriflame'&&activeImportToken113){for(const r of actual){if(r.op.collection===FB.orders)oriflameReceipts130.set(r.op.key,{token:activeImportToken113,data:r.data?JSON.parse(JSON.stringify(r.data)):null});}}
   for(const r of actual){const g=r.op.key;if(r.op.collection===FB.orders){if(!r.data){delete db.orders[g];delete cloudFP.orders[g]}else{db.orders[g]=r.data;cloudFP.orders[g]=stableJSON(mapPayload('orders',g,r.data));committed.push(g)}}else if(r.op.collection===FB.contacts){db.contacts[g]=r.data;cloudFP.contacts[g]=stableJSON(r.data)}else if(r.op.collection===FB.snapshots){db.snapshots[g]=r.data;cloudFP.snapshots[g]=stableJSON(mapPayload('snapshots',g,r.data))}}
@@ -3525,6 +3719,7 @@ $('processServi').addEventListener('click',()=>withImportLease(async()=>{
       clearServiPending(orderTargets,sourceTargets);
       btn.textContent='Completado';
       showResult('resServi',`Modificados: <b>${r.updated}</b> · Omitidos iguales: <b>${r.unchanged}</b> · Entregados nuevos: <b>${r.deliveredNow}</b> · Protegidos completos: <b>${r.locked}</b> · Guías no reconocidas: <b>${r.notFound}</b> · Fechas inválidas rechazadas: <b>${r.invalidDate||0}</b> · Enviados a Firebase: <b>${orderTargets.length}</b> · <b>Firebase verificado</b>`);
+      if((r.matchedGuides||[]).length||r.locked||orderTargets.length){btn.textContent='Publicando cambios en Distribución…';await dpFinalCourier()}else dpMessage('No hubo guías reconocidas; no se abrió una nueva publicación.');
       notifyBaseLoad('servi',true,rows.length,'resServi','txtServi',originalValue);
     }else{
       setServiPending(orderTargets,sourceTargets);
@@ -3534,6 +3729,7 @@ $('processServi').addEventListener('click',()=>withImportLease(async()=>{
     }
   }catch(e){notifyBaseFailure('servi','resServi',e)}finally{btn.disabled=false;setTimeout(()=>{btn.textContent='Actualizar status'},250)}
 }));
+$('dpRetry').addEventListener('click',()=>withImportLease(async()=>{const b=$('dpRetry');b.disabled=true;try{dpMessage('Comprobando publicación confirmada…');await dpDrain()}catch(e){dpError(e)}finally{b.disabled=false}}));
 $('processTc').addEventListener('click',()=>withImportLease(async()=>{
   const originalValue=$('txtTc').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías encontradas: <b>${r.matched}</b> · Sin coincidencia activa: <b>${r.notFound}</b> · Excluidas por cierre/inactividad local: <b>${r.excluded}</b> · Guías a sincronizar: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);notifyBaseLoad('tc',ok,rows.length,'resTc','txtTc',originalValue)}catch(e){notifyBaseFailure('tc','resTc',e)}finally{btn.disabled=false;btn.textContent=oldText}}));
 async function verifyOriflameLoad116(r,progress=()=>{}){
