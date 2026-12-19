@@ -405,7 +405,7 @@ table{border-collapse:collapse;width:max-content;min-width:100%;font-size:10px}t
 <strong style="color:#17675b">Publicación automática · Distribución</strong>
 <div id="dpStatus" role="status" aria-live="polite" style="margin:5px 0">Se activa al confirmar la última base (Servientrega).</div>
 <div id="dpUid" hidden style="font-size:12px;overflow-wrap:anywhere;user-select:all"></div>
-<button type="button" class="btn btn-outline" id="dpRetry">Reintentar publicación confirmada / vincular equipo</button>
+<button type="button" class="btn btn-outline" id="dpRetry" hidden style="display:none">Reintentar publicación confirmada / vincular equipo</button>
 </div>
       </div>
       <div id="paste-tc" style="display:none">
@@ -725,7 +725,7 @@ const FIREBASE_CONFIG={
   messagingSenderId:"566693500762",
   appId:"1:566693500762:web:07644208d73ff371770563"
 };
-const APP_BUILD='v131.20261218.1';
+const APP_BUILD='v132.20261218.1';
 const WRITE_GATE='SERVI_V33';
 const FB={
   config:'servientrega_configuracion',
@@ -2690,6 +2690,13 @@ async function dpPublishPacket(dest,events){
  });
 }
 function dpCheckLease(){if(!activeImportToken113||importLeaseError113||staleBuildLocked)throw Error('La carga ya no está autorizada; publicación pendiente.')}
+// El respaldo solo aparece cuando se necesita. La preferencia local no concede permisos.
+const DP_RETRY_KEY='distribucion-servientrega-retry-visible-v1';
+function dpRetryUI(show,persist=true){
+ const b=$('dpRetry');if(b){b.hidden=!show;if(show)b.style.removeProperty('display');else b.style.display='none';}
+ if(persist)try{localStorage.setItem(DP_RETRY_KEY,show?'1':'0')}catch{}
+}
+function dpRestoreRetryUI(){let show=false;try{show=localStorage.getItem(DP_RETRY_KEY)==='1'}catch{}dpRetryUI(show,false)}
 function dpMessage(msg,uid=''){
  const el=$('dpStatus'),code=$('dpUid');
  if(el)el.textContent=msg;
@@ -2719,7 +2726,7 @@ async function dpDrain(){
  dpCheckLease();
  const dest=await dpConnect();
  const control=await dpState().get({source:'server'}),frontier=control.data()?.frontierAt;
- if(!frontier){dpMessage('Equipo autorizado · todavía no hay una base courier final confirmada.');return}
+ if(!frontier){dpMessage('Equipo autorizado · todavía no hay una base courier final confirmada.');dpRetryUI(false);return}
  let packets=0,reads=0,writes=0,paused=false;
  while(true){
   dpCheckLease();
@@ -2742,6 +2749,7 @@ async function dpDrain(){
   if(paused||q.size<8)break;
  }
  if(packets)await dest.collection('portal_push_state').doc('servientrega').set({lastSuccess:dpFV().serverTimestamp(),packets,members:writes,complete:!paused});
+ dpRetryUI(paused);
  dpMessage(paused?'Distribución · pausa preventiva: '+writes+' cambios publicados. Los pendientes se conservan para el siguiente cierre o reintento.':packets?'Distribución actualizada · '+writes+' escrituras de socios · '+reads+' lecturas de publicación.':'Distribución · sin cambios pendientes. 0 escrituras de socios.');
 }
 async function dpFinalCourier(){
@@ -2759,6 +2767,7 @@ async function dpFinalCourier(){
  }catch(e){dpError(e)}
 }
 function dpError(e){
+ dpRetryUI(true);
  console.warn('Publicación Distribución pendiente',e);
  const uid=dpDestination?.auth?.currentUser?.uid||'';
  if(e?.code==='permission-denied')dpMessage('La carga original está confirmada. Distribución pendiente: autoriza este equipo y pulsa reintentar.',uid);
@@ -3729,6 +3738,7 @@ $('processServi').addEventListener('click',()=>withImportLease(async()=>{
     }
   }catch(e){notifyBaseFailure('servi','resServi',e)}finally{btn.disabled=false;setTimeout(()=>{btn.textContent='Actualizar status'},250)}
 }));
+dpRestoreRetryUI();
 $('dpRetry').addEventListener('click',()=>withImportLease(async()=>{const b=$('dpRetry');b.disabled=true;try{dpMessage('Comprobando publicación confirmada…');await dpDrain()}catch(e){dpError(e)}finally{b.disabled=false}}));
 $('processTc').addEventListener('click',()=>withImportLease(async()=>{
   const originalValue=$('txtTc').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías encontradas: <b>${r.matched}</b> · Sin coincidencia activa: <b>${r.notFound}</b> · Excluidas por cierre/inactividad local: <b>${r.excluded}</b> · Guías a sincronizar: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);notifyBaseLoad('tc',ok,rows.length,'resTc','txtTc',originalValue)}catch(e){notifyBaseFailure('tc','resTc',e)}finally{btn.disabled=false;btn.textContent=oldText}}));
