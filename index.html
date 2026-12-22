@@ -2,6 +2,235 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
+<style id="of-version-style">/* Version notice: isolated from existing UI and application styles. */
+#of-version-notice{position:fixed;z-index:100000;right:16px;bottom:16px;width:min(390px,calc(100% - 32px));box-sizing:border-box;background:#fff;border:1px solid #cfe3db;border-radius:14px;padding:14px;box-shadow:0 8px 32px #153e3029;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#173d33;display:flex;flex-direction:column;gap:10px;line-height:1.4;text-align:left}
+#of-version-notice .ofv-row{display:flex;align-items:center;gap:10px}
+#of-version-notice .ofv-icon{display:grid;place-items:center;flex:none;width:36px;height:36px;background:#e2f3eb;color:#176b5d;border-radius:10px;font-size:24px;font-weight:650}
+#of-version-notice .ofv-copy{display:grid;gap:4px;min-width:0}
+#of-version-notice .ofv-copy strong{display:block;font-size:15px;font-weight:750;color:#183b31;letter-spacing:normal}
+#of-version-notice #of-version-status{font-size:12px;color:#526b62;overflow-wrap:anywhere}
+#of-version-notice #of-version-apply{display:block;width:100%;border:1px solid #176b5d;color:white;background:#176b5d;border-radius:9px;padding:10px 14px;font-size:13px;font-weight:700;line-height:1.3;min-height:44px;cursor:pointer}
+#of-version-notice #of-version-apply:hover{background:#0d5448}
+#of-version-notice #of-version-apply:focus-visible{outline:3px solid #8fceba;outline-offset:2px}
+@media(max-width:560px){#of-version-notice{right:10px;bottom:calc(10px + env(safe-area-inset-bottom,0px));width:calc(100% - 20px);padding:12px}}
+
+#of-version-notice[hidden]{display:none!important}
+#of-version-notice .ofv-actions{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px}
+#of-version-notice #of-version-later{min-height:44px;padding:10px 12px;border:1px solid #d3e2da;border-radius:9px;background:#fff;color:#41645a;font-size:13px;font-weight:650;cursor:pointer}
+#of-version-notice #of-version-later:hover{background:#f0f7f3}
+</style>
+<script id="of-version-control">
+// Independent static version check. Does not access Firebase.
+(function(){
+ 'use strict';
+ const local={"app":"servientrega","release":202612220001,"version":"132.2","operationalBuild":"v132.20261218.1"};
+ const PERIOD=300000, MIN_FOCUS=15000, TIMEOUT=8000;
+ const guards=[], operations=new Set();
+ let timer=null,flight=null,lastCheck=0,remote=null,banner=null,status=null,action=null,checkingUI=false,autoTried=false,majorHook=null,majorHandled=false,started=false,snoozeUntil=0;
+ const control={
+  guard(fn){if(typeof fn==='function')guards.push(fn)},
+  watch(p){if(p&&typeof p.then==='function'){const token={};operations.add(token);p.then(()=>operations.delete(token),()=>operations.delete(token))}return p},
+  wrap(fn){return function(...args){return control.watch(fn.apply(this,args))}},
+  major(fn){majorHook=typeof fn==='function'?fn:null},
+  check(){return check(false)}
+ };
+ globalThis.__oriflameReleaseControl=control;
+ const online=()=>navigator.onLine!==false;
+ const visible=()=>document.visibilityState!=='hidden';
+ function isVisible(el){
+  if(!el||el.hidden)return false;
+  const cs=getComputedStyle(el);return cs.display!=='none'&&cs.visibility!=='hidden'&&el.getClientRects().length>0;
+ }
+ function blockReason(){
+  if(operations.size)return 'Hay una operación en curso. Espera que termine.';
+  for(const guard of guards){try{const r=guard();if(r)return typeof r==='string'?r:'Hay una operación en curso. Espera que termine.'}catch{return 'La plataforma aún está preparando sus datos.'}}
+  if(local.app!=='distribucion'){
+   const modals=document.querySelectorAll('dialog[open],[role="dialog"],.modal-bg,.modal-backdrop,.chart-modal-backdrop,.comment-editor-backdrop,.modal.show,#modal');
+   if(Array.from(modals).some(isVisible))return 'Cierra o guarda la operación abierta antes de actualizar.';
+  }
+  const buttons=document.querySelectorAll('button:disabled,input[type="submit"]:disabled,[aria-busy="true"]');
+  if(Array.from(buttons).some(el=>isVisible(el)&&((el.getAttribute('aria-busy')==='true')||/\b(guardando|procesando|confirmando|publicando|sincronizando|cargando|actualizando|aplicando|comprobando|validando|enviando|registrando|liberando|eliminando|verificando)\b/i.test(el.textContent||el.value||''))))return 'Hay una operación en curso. Espera que termine.';
+  return '';
+ }
+ const portalAdmin=()=>local.app==='distribucion'&&isVisible(document.getElementById('adminView'));
+ function pristinePublic(){
+  if(local.app!=='distribucion'||portalAdmin())return false;
+  const code=document.getElementById('code'), result=document.getElementById('results'),empty=document.getElementById('emptyCopy'),notice=document.getElementById('notice');
+  if(!code||!result||code.value.trim()||isVisible(result)||isVisible(empty)||isVisible(notice))return false;
+  const active=document.activeElement;
+  if(active&&active.matches('input,textarea,select,[contenteditable="true"]'))return false;
+  return true;
+ }
+ function targetKey(r){return 'oriflame-release-attempt:'+local.app+':'+r.release}
+ function attempted(r){try{return sessionStorage.getItem(targetKey(r))==='1'}catch{return true}}
+ function remember(r){try{sessionStorage.setItem(targetKey(r),'1');return true}catch{return false}}
+ function navigate(r){
+  const url=new URL(location.href);url.searchParams.set('_ofv',String(r.release));
+  remember(r);location.replace(url.href);
+ }
+ function renderBanner(){
+  if(!remote||!document.body)return;
+  if(Date.now()<snoozeUntil){if(banner)banner.hidden=true;return;}
+  if(!banner){
+   banner=document.createElement('aside');banner.id='of-version-notice';banner.setAttribute('aria-label','Actualización de la plataforma');
+   banner.innerHTML='<div class="ofv-row"><span class="ofv-icon" aria-hidden="true">↻</span><div class="ofv-copy"><strong>Nueva versión disponible</strong><span id="of-version-status" aria-live="polite"></span></div></div><div class="ofv-actions"><button type="button" id="of-version-later">Más tarde</button><button type="button" id="of-version-apply">Actualizar ahora</button></div>';
+   document.body.appendChild(banner);status=banner.querySelector('#of-version-status');action=banner.querySelector('#of-version-apply');
+   action.addEventListener('click',()=>apply(false));
+   banner.querySelector('#of-version-later').addEventListener('click',()=>{snoozeUntil=Date.now()+PERIOD;banner.hidden=true});
+  }
+  banner.hidden=false;
+  const reason=blockReason();
+  status.textContent=reason||('Versión '+remote.version+' disponible. '+(local.app==='distribucion'&&!portalAdmin()?'Consulta o actualiza cuando estés listo.':'Termina y guarda tus cambios antes de actualizar.'));
+  // The button stays clickable: a fresh guard check is performed immediately before any navigation.
+  if(!reason&&!majorHandled&&majorHook){
+   try{majorHandled=majorHook(remote)===true}catch{}
+  }
+ }
+ function apply(automatic){
+  if(!remote||!online()||!visible())return false;
+  const reason=blockReason();
+  if(reason){if(status)status.textContent=reason;return false}
+  if(automatic){
+   // Only an untouched public search can be replaced automatically. Persist attempt per target
+   // so a manifest deployed before the HTML or an old CDN response cannot cause a reload loop.
+   if(Date.now()<snoozeUntil||autoTried||!pristinePublic()||attempted(remote))return false;
+   autoTried=true;if(!remember(remote))return false;
+  }else if(local.app!=='distribucion'||portalAdmin()){
+   if(!window.confirm('¿Terminaste de guardar tus cambios? La página se actualizará a la versión '+remote.version+'.'))return false;
+   if(blockReason()){renderBanner();return false}
+  }else if(!pristinePublic()){
+   if(!window.confirm('Se actualizará la página y tendrás que volver a consultar tu código. ¿Continuar?'))return false;
+   if(blockReason()){renderBanner();return false}
+  }
+  navigate(remote);return true;
+ }
+ function schedule(){
+  if(timer!==null){clearTimeout(timer);timer=null}
+  if(started&&visible()&&online()&&/^https?:$/.test(location.protocol))timer=setTimeout(()=>{void check(false)},PERIOD);
+ }
+ async function check(focus){
+  if(!started||!visible()||!online()||!/^https?:$/.test(location.protocol)){schedule();return}
+  if(flight)return flight;
+  if(focus&&lastCheck&&Date.now()-lastCheck<MIN_FOCUS){renderBanner();if(remote)apply(true);schedule();return}
+  lastCheck=Date.now();
+  const abort=new AbortController(),deadline=setTimeout(()=>abort.abort(),TIMEOUT);
+  flight=(async()=>{
+   try{
+    const url=new URL('version.json',location.href);url.searchParams.set('_',String(Math.floor(Date.now()/60000)));
+    const response=await fetch(url.href,{method:'GET',cache:'no-store',credentials:'same-origin',redirect:'error',signal:abort.signal});
+    if(!response.ok)return;
+    const v=await response.json();
+    if(!v||v.app!==local.app||!Number.isSafeInteger(v.release)||v.release<=local.release||typeof v.version!=='string'||!v.version.trim()||v.version.length>60)return;
+    if(!remote||v.release>remote.release){remote={app:v.app,release:v.release,version:v.version.trim(),operationalBuild:typeof v.operationalBuild==='string'?v.operationalBuild.slice(0,60):''};autoTried=false;majorHandled=false;snoozeUntil=0}
+    renderBanner();apply(true);
+   }catch(e){/* Missing file, offline, malformed JSON: keep the operational app running. */}
+  })();
+  try{await flight}finally{clearTimeout(deadline);flight=null;schedule()}
+ }
+ function start(){
+  if(started)return;started=true;
+  // Clean the cache-busting query once the requested build really loaded, not while still stale.
+  try{const u=new URL(location.href);if(u.searchParams.get('_ofv')===String(local.release)){u.searchParams.delete('_ofv');history.replaceState(history.state,'',u.href)}}catch{}
+  void check(false);
+ }
+ document.addEventListener('visibilitychange',()=>{if(visible())void check(true);else if(timer!==null){clearTimeout(timer);timer=null}});
+ window.addEventListener('focus',()=>void check(true));
+ window.addEventListener('online',()=>void check(true));
+ window.addEventListener('offline',()=>{if(timer!==null){clearTimeout(timer);timer=null}});
+ // If the published notice arrived while a user was consulting, wait until the public form is clear.
+ document.addEventListener('click',()=>{if(!remote||checkingUI)return;checkingUI=true;setTimeout(()=>{checkingUI=false;renderBanner();apply(true)},350)},true);
+ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();
+})();
+
+</script>
+<script id="of-device-link">
+// An enrollment request never grants publishing permissions. Only the administrator may approve.
+// Poll only the browser's own permission document, only while a request is pending and visible.
+(function(){
+ const permitted=['servientrega','laar','urbano','scg','tg'];
+ const own=(r,c)=>Array.isArray(r?.couriers)&&r.couriers.includes(c);
+ const visible=()=>document.visibilityState!=='hidden'&&navigator.onLine!==false;
+ const getLocal=k=>{try{return localStorage.getItem(k)==='1'}catch{return false}};
+ const setLocal=(k,v)=>{try{if(v)localStorage.setItem(k,'1');else localStorage.removeItem(k)}catch{}};
+ function create(c,opts){
+  if(!permitted.includes(c))throw Error('Canal inválido');
+  const key='of-link-pending-v1:'+c;let memory=false,phase='idle',session=null,task=null,timer=null,attempts=0,failures=0,epoch=0,lastCheck=0;
+  const pending=()=>memory||getLocal(key);
+  const mark=v=>{memory=v;setLocal(key,v)};
+  const stop=()=>{if(timer!==null){clearTimeout(timer);timer=null}};
+  const active=()=>!opts.valid||opts.valid();
+  const later=(delay,fn)=>{stop();if(visible()&&active())timer=setTimeout(()=>{timer=null;void fn()},delay)};
+  function success(){epoch++;stop();phase='idle';session=null;attempts=0;failures=0;mark(false)}
+  async function recover(){
+   if(phase!=='approved'||!pending()||!active()||!visible())return;
+   let ready=false;try{ready=opts.ready()}catch{}
+   if(!ready){later(15000,recover);return}
+   const runEpoch=epoch;phase='recovering';let done=false;
+   try{done=await opts.retry()}catch(e){console.warn('Distribución: recuperación pendiente',e)}
+   if(epoch!==runEpoch)return;
+   if(done){success();return}
+   // Retry lock/network failures only a few times per session, respecting original batch limits.
+   phase='approved';if(++failures<=3)later(120000,recover);
+   else opts.notice('Equipo autorizado. Publicación pendiente; se retomará con la siguiente carga.',session?.uid||'');
+  }
+  function approved(){phase='approved';mark(true);attempts=0;failures=0;opts.notice('Equipo autorizado. Recuperando publicación pendiente…',session?.uid||'');later(1200,recover)}
+  function schedule(){later(attempts<5?120000:300000,poll)}
+  async function poll(){
+   if(phase!=='waiting'||!pending()||!active()||!visible()||task)return;
+   const runEpoch=epoch;lastCheck=Date.now();attempts++;
+   task=(async()=>{try{
+    const ok=own(await session.permission(),c);
+    if(epoch!==runEpoch)return;
+    if(ok)approved();else schedule();
+   }catch(e){if(epoch===runEpoch){console.warn('Comprobación de vinculación',e);schedule()}}})();
+   try{await task}finally{task=null}
+  }
+  async function request(resuming=false){
+   if(!active())return;
+   if(task)return task;
+   if(phase==='waiting'){opts.notice('Solicitud enviada a Administración de Distribución. Se publicará automáticamente al autorizar el equipo.',session?.uid||'');if(Date.now()-lastCheck>=120000)void poll();else if(timer===null)schedule();return}
+   if(phase==='recovering')return;
+   const runEpoch=epoch;
+   task=(async()=>{try{
+    const next=await opts.connect();if(epoch!==runEpoch||!active())return;
+    session=next;const p=await next.permission();if(epoch!==runEpoch||!active())return;
+    lastCheck=Date.now();
+    if(own(p,c)){if(resuming||pending())approved();else opts.notice('El equipo ya tiene autorización para este canal. Revisa el detalle de la publicación pendiente; no se necesita vincular nuevamente.',next.uid);return}
+    // Read once before creating. Rules forbid client overwrite of an existing request.
+    const existing=await next.request(c);
+    if(epoch!==runEpoch||!active())return;
+    if(!existing){try{await next.create(c)}catch(e){if(!await next.request(c))throw e}}
+    if(epoch!==runEpoch||!active())return;
+    mark(true);phase='waiting';attempts=0;
+    opts.notice('Solicitud enviada a Administración de Distribución. Se publicará automáticamente al autorizar el equipo.',next.uid);
+    schedule();
+   }catch(e){if(epoch===runEpoch){console.warn('No se pudo solicitar vinculación',e);opts.notice('Publicación pendiente. No se pudo registrar la solicitud; se intentará en la próxima carga.',session?.uid||'')}}})();
+   try{await task}finally{task=null}
+  }
+  function wake(){
+   if(!visible()||!active())return;
+   if(phase==='waiting'){if(Date.now()-lastCheck>=120000)void poll();else if(timer===null)schedule()}
+   else if(phase==='approved'&&timer===null&&failures<=3)later(1200,recover);
+   else if(phase==='idle'&&pending())void request(true);
+  }
+  document.addEventListener('visibilitychange',()=>{if(visible())wake();else stop()});
+  window.addEventListener('online',wake);window.addEventListener('focus',wake);
+  return {request,success,resume:()=>request(true),pending,waiting:()=>phase==='waiting',wake};
+ }
+ function compat(dest,uid,stamp){
+  const r=c=>dest.collection('portal_link_requests').doc(uid+'_'+c);
+  return {uid,permission:async()=>{const s=await dest.collection('portal_publishers').doc(uid).get({source:'server'});return s.data()},request:async c=>(await r(c).get({source:'server'})).exists,create:c=>r(c).set({uid,courier:c,requestedAt:stamp()})};
+ }
+ function modular(dest,uid,sdk){
+  const r=c=>sdk.doc(dest,'portal_link_requests',uid+'_'+c);
+  return {uid,permission:async()=>{const s=await sdk.getDocFromServer(sdk.doc(dest,'portal_publishers',uid));return s.data()},request:async c=>(await sdk.getDocFromServer(r(c))).exists(),create:c=>sdk.setDoc(r(c),{uid,courier:c,requestedAt:sdk.serverTimestamp()})};
+ }
+ globalThis.OfDeviceLink={create,compat,modular,getLocal,setLocal};
+})();
+
+</script>
+
+
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="X-UA-Compatible" content="IE=edge">
 <title>Gestión Servientrega · Oriflame · sincronización optimizada</title>
@@ -1461,10 +1690,10 @@ function updateOrderLive(guia,patch,{render='smart'}={}){
  const fp=cloudFP.orders[guia],base=fp?JSON.parse(fp):null,meta={_syncClient:CLIENT_ID,_syncAt:Date.now()};Object.assign(o,patch,meta);localCache();
  const fields=Object.keys(patch);if(render==='orders')renderOrders();else if(render==='all')renderAll();else refreshActiveForOrderChange(guia,fields,false);
  setCloudStatus('Firebase: sincronizando...','saving');const ref=fsDB.collection(FB.orders).doc(safeDocId(guia));
- fsDB.runTransaction(async tx=>{const remote=await readEditableOrder119(tx,ref);
+ const ofLiveWrite=fsDB.runTransaction(async tx=>{const remote=await readEditableOrder119(tx,ref);
   for(const k of fields){if(k.startsWith('_')||!base)continue;if(stableJSON(remote[k])!==stableJSON(base[k])&&stableJSON(remote[k])!==stableJSON(patch[k]))throw Error('Otro colaborador modificó '+k+'. Revisa el dato actualizado antes de volver a editar.');}
   const next={...remote,...patch,_syncClient:CLIENT_ID,_syncAt:Date.now()};if(patch._editedFields)next._editedFields={...remote._editedFields,...patch._editedFields};tx.set(ref,guardedData(next),{merge:false});return next;
- }).then(async next=>{db.orders[guia]=next;cloudFP.orders[guia]=stableJSON(mapPayload('orders',guia,next));localCache();await publishOrderDistribution('order',[guia],[]);flashSaved();scheduleCloudRender()}).catch(async err=>{console.error(err);setCloudStatus('Firebase: error al guardar','error');toast(err.message||'No se pudo sincronizar');await fetchOrderFromServer(guia)});return true;
+ }).then(async next=>{db.orders[guia]=next;cloudFP.orders[guia]=stableJSON(mapPayload('orders',guia,next));localCache();await publishOrderDistribution('order',[guia],[]);flashSaved();scheduleCloudRender()}).catch(async err=>{console.error(err);setCloudStatus('Firebase: error al guardar','error');toast(err.message||'No se pudo sincronizar');await fetchOrderFromServer(guia)});globalThis.__oriflameReleaseControl?.watch(ofLiveWrite);return true;
 }
 
 function stableJSON(v){try{return JSON.stringify(v??null,(_k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x)}catch(e){return''}}
@@ -2702,7 +2931,7 @@ function dpMessage(msg,uid=''){
  if(el)el.textContent=msg;
  if(code){code.hidden=!uid;code.textContent=uid?'UID para autorizar este equipo: '+uid:''}
 }
-async function dpConnect(){
+async function dpDeviceIdentity(){
  if(!dpDestination){
   const app=firebase.apps.find(a=>a.name==='distribucion-emisor-v1')||firebase.initializeApp(DP_CONFIG,'distribucion-emisor-v1');
   dpDestination={auth:app.auth(),db:app.firestore()};
@@ -2713,8 +2942,12 @@ async function dpConnect(){
  if(!a.currentUser)await a.signInAnonymously();
  if(!a.currentUser?.isAnonymous)throw Error('Identidad del emisor no válida.');
  const uid=a.currentUser.uid;
+ return dpDestination.db;
+}
+async function dpConnect(){
+ await dpDeviceIdentity();const a=dpDestination.auth;const uid=a.currentUser.uid;
  try{await dpDestination.db.collection('portal_push_state').doc('servientrega').get({source:'server'});}
- catch(e){dpMessage('Publicación pendiente. Autoriza este navegador en Firebase de Distribución y pulsa reintentar.',uid);throw e}
+ catch(e){dpMessage('Publicación pendiente. Solicitando vinculación a Administración.',uid);throw e}
  return dpDestination.db;
 }
 async function dpVerifyLease(){
@@ -2726,7 +2959,7 @@ async function dpDrain(){
  dpCheckLease();
  const dest=await dpConnect();
  const control=await dpState().get({source:'server'}),frontier=control.data()?.frontierAt;
- if(!frontier){dpMessage('Equipo autorizado · todavía no hay una base courier final confirmada.');dpRetryUI(false);return}
+ if(!frontier){dpMessage('Equipo autorizado · todavía no hay una base courier final confirmada.');dpRetryUI(false);dpLink.success();return}
  let packets=0,reads=0,writes=0,paused=false;
  while(true){
   dpCheckLease();
@@ -2748,8 +2981,8 @@ async function dpDrain(){
   }
   if(paused||q.size<8)break;
  }
- if(packets)await dest.collection('portal_push_state').doc('servientrega').set({lastSuccess:dpFV().serverTimestamp(),packets,members:writes,complete:!paused});
- dpRetryUI(paused);
+ await dest.collection('portal_push_state').doc('servientrega').set({lastSuccess:dpFV().serverTimestamp(),packets,members:writes,complete:!paused});
+ dpRetryUI(paused);dpLink.success();
  dpMessage(paused?'Distribución · pausa preventiva: '+writes+' cambios publicados. Los pendientes se conservan para el siguiente cierre o reintento.':packets?'Distribución actualizada · '+writes+' escrituras de socios · '+reads+' lecturas de publicación.':'Distribución · sin cambios pendientes. 0 escrituras de socios.');
 }
 async function dpFinalCourier(){
@@ -2770,8 +3003,9 @@ function dpError(e){
  dpRetryUI(true);
  console.warn('Publicación Distribución pendiente',e);
  const uid=dpDestination?.auth?.currentUser?.uid||'';
- if(e?.code==='permission-denied')dpMessage('La carga original está confirmada. Distribución pendiente: autoriza este equipo y pulsa reintentar.',uid);
+ if(e?.code==='permission-denied')dpMessage('La carga original está confirmada. Distribución pendiente: solicitando vinculación a Administración.',uid);
  else dpMessage('Distribución pendiente · '+String(e?.message||e).slice(0,200)+'. La carga original no se revierte.',uid);
+ if(e?.code==='permission-denied'&&uid)void dpLink.request();
 }
 
 async function commitImportOps(kind,ops,onProgress,batchSize){
@@ -3738,7 +3972,20 @@ $('processServi').addEventListener('click',()=>withImportLease(async()=>{
     }
   }catch(e){notifyBaseFailure('servi','resServi',e)}finally{btn.disabled=false;setTimeout(()=>{btn.textContent='Actualizar status'},250)}
 }));
+const dpLink=OfDeviceLink.create('servientrega',{
+  connect:async()=>OfDeviceLink.compat(await dpDeviceIdentity(),dpDestination.auth.currentUser.uid,()=>firebase.firestore.FieldValue.serverTimestamp()),
+  ready:()=>(firebaseReady&&!!fsDB&&!importInProgress&&!closingBusy&&!staleBuildLocked&&!cloudSyncRunning&&!cloudApplying&&!deliverySaveBusy118&&!gestionSaving113),
+  retry:async()=>{let done=false;await withImportLease(async()=>{try{await dpDrain();done=true}catch(e){dpError(e)}},true);return done},
+  notice:(message,uid)=>{dpMessage(message,uid);if(dpLink.waiting())dpRetryUI(false,false)}
+});
 dpRestoreRetryUI();
+// Resume once for old versions that retained a pending publication, or after a successful request.
+setTimeout(()=>{
+ const migration='of-link-migrated-v1:servientrega';
+ const legacy=OfDeviceLink.getLocal(DP_RETRY_KEY)&&!OfDeviceLink.getLocal(migration);
+ OfDeviceLink.setLocal(migration,true);
+ if(dpLink.pending()||legacy)void dpLink.resume();
+},1800);
 $('dpRetry').addEventListener('click',()=>withImportLease(async()=>{const b=$('dpRetry');b.disabled=true;try{dpMessage('Comprobando publicación confirmada…');await dpDrain()}catch(e){dpError(e)}finally{b.disabled=false}}));
 $('processTc').addEventListener('click',()=>withImportLease(async()=>{
   const originalValue=$('txtTc').value;const rows=parseTSV(originalValue);if(!rows.length)return toast('No hay datos para procesar');if(!validateBaseBeforeProcess(rows,'tc','resTc'))return;saveSafetyBackup(db,'antes_de_carga');const btn=$('processTc'),oldText=btn.textContent;btn.disabled=true;btn.textContent='Cruzando TC...';try{const prep=await prepareTcOrdersFromFirebase(rows);btn.textContent='Sincronizando...';const r=processTcRows(prep.rows);r.nonServi=(r.nonServi||0)+(prep.omitted||0);renderAll();const ok=await syncExplicitBulkNow('tc',{orderGuides:r.changedGuides,tcGuides:r.sourceGuides,contactSocios:r.contactSocios,guidePhoneGuides:r.guidePhoneGuides,onProgress:p=>btn.textContent=p.phase==='signal'?`Distribuyendo ${p.done}/${p.total}`:`Guardando ${p.done}/${p.total}`});showResult('resTc',`Actualización global · Guías encontradas: <b>${r.matched}</b> · Sin coincidencia activa: <b>${r.notFound}</b> · Excluidas por cierre/inactividad local: <b>${r.excluded}</b> · Guías a sincronizar: <b>${r.guideMatches}</b> · TC auxiliar: <b>No almacenado</b> · Omitidas iguales: <b>${r.unchanged}</b>${r.nonServi?` · Otros couriers omitidos: <b>${r.nonServi}</b>`:''}${prep.loaded?` · Guías recuperadas de Firebase: <b>${prep.loaded}</b>`:''} · Contactos nuevos: <b>${r.masterAdded}</b> · Actualizados: <b>${r.masterUpdated}</b> · Celulares recuperados: <b>${r.recovered}</b>${ok?' · <b>Firebase sincronizado</b>':' · <b style="color:#b42318">No se confirmó la sincronización; conserva TC y reintenta</b>'}`);notifyBaseLoad('tc',ok,rows.length,'resTc','txtTc',originalValue)}catch(e){notifyBaseFailure('tc','resTc',e)}finally{btn.disabled=false;btn.textContent=oldText}}));
@@ -3818,20 +4065,20 @@ const IMPORT_DONE_KEY='servientrega_import_finished_v112';
 let importFinishedToken='';
 try{importFinishedToken=sessionStorage.getItem(IMPORT_DONE_KEY)||''}catch(e){}
 function rememberFinishedImport(token){importFinishedToken=token;try{if(token)sessionStorage.setItem(IMPORT_DONE_KEY,token);else sessionStorage.removeItem(IMPORT_DONE_KEY)}catch(e){}}
-async function withImportLease(job){
- if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso en esta pestaña');return}
- if(!firebaseReady||!fsDB){toast('Firebase no conectado');return}
+async function withImportLease(job,quiet=false){
+ if(importInProgress||closingBusy){!quiet&&toast('Hay otra carga o cierre en curso en esta pestaña');return}
+ if(!firebaseReady||!fsDB){!quiet&&toast('Firebase no conectado');return}
  // Web Locks impide duplicados incluso si otra pestaña copió sessionStorage.
  if(typeof navigator!=='undefined'&&navigator.locks?.request){
   return navigator.locks.request('servientrega_import_v112',{ifAvailable:true},async lock=>{
-   if(!lock){toast('Hay una carga activa en otra pestaña de este navegador');return}
-   return runImportLeaseV112(job);
+   if(!lock){!quiet&&toast('Hay una carga activa en otra pestaña de este navegador');return}
+   return runImportLeaseV112(job,quiet);
   });
  }
- return runImportLeaseV112(job);
+ return runImportLeaseV112(job,quiet);
 }
-async function runImportLeaseV112(job){
- if(importInProgress||closingBusy){toast('Hay otra carga o cierre en curso en esta pestaña');return}
+async function runImportLeaseV112(job,quiet=false){
+ if(importInProgress||closingBusy){!quiet&&toast('Hay otra carga o cierre en curso en esta pestaña');return}
  importInProgress=true;oriflameReceipts130.clear();pendingImportNotice=null;setCloudStatus('Firebase: autorizando carga…','saving');
  const ref=fsDB.collection(FB.sync).doc('import_lock_v105'),token=writeNonce();let acquired=false,releaseError=null,approvedToken='',heartbeat=null,renewing=null;
  const acquire=()=>fsDB.runTransaction(async tx=>{
@@ -3850,7 +4097,7 @@ async function runImportLeaseV112(job){
   try{await acquire()}catch(e){
    // Los bloqueos antiguos no tienen prueba de finalización. Nunca asumir que
    // una sesión duplicada o una carga anterior interrumpida está inactiva.
-   if(!e.importLock?.own)throw e;
+   if(quiet||!e.importLock?.own)throw e;
    if(!confirm('Existe un bloqueo anterior de esta sesión. ¿Confirmas que ninguna carga de Oriflame, Servientrega o TCIII está ejecutándose en otra pestaña o equipo?\n\nAceptar: recuperar el bloqueo e iniciar esta carga. Cancelar: conservar el bloqueo.')){
     setCloudStatus('Firebase: carga cancelada','');return;
    }
@@ -3859,7 +4106,7 @@ async function runImportLeaseV112(job){
   acquired=true;rememberFinishedImport('');activeImportToken113=token;importLeaseError113=null;
   heartbeat=setInterval(()=>{if(renewing||importLeaseError113)return;renewing=fsDB.runTransaction(async tx=>{const d=await tx.get(ref);if(!d.exists||d.data().token!==token)throw Error('Se perdió el bloqueo de carga. Reintenta la base.');tx.set(ref,guardedData({token,client:CLIENT_ID,until:Date.now()+180000}),{merge:false});}).catch(e=>{importLeaseError113=e;console.warn('Renovación de bloqueo',e)}).finally(()=>{renewing=null});},45000);
   return await job();
- }catch(e){console.error(e);setCloudStatus('Firebase: carga no iniciada o interrumpida','error');alert(e.message||'Carga no confirmada');}
+ }catch(e){console.error(e);setCloudStatus('Firebase: carga no iniciada o interrumpida','error');!quiet&&alert(e.message||'Carga no confirmada');}
  finally{
   if(heartbeat)clearInterval(heartbeat);if(renewing)await renewing;activeImportToken113='';importLeaseError113=null;
   if(acquired){
@@ -3874,7 +4121,7 @@ async function runImportLeaseV112(job){
   const notice=pendingImportNotice;pendingImportNotice=null;
   if(releaseError)setCloudStatus('Firebase: liberación pendiente; se reintentará al cargar','error');
   if(notice){if(releaseError){const result=$(notice[3]);if(result)result.append(document.createTextNode(' · Aviso: no se confirmó la liberación del bloqueo. La próxima carga de esta sesión intentará recuperarlo automáticamente.'));}notifyBaseLoad(...notice);}
-  else if(releaseError)alert('No se confirmó la liberación del bloqueo. La próxima carga de esta sesión intentará recuperarlo automáticamente.');
+  else if(releaseError&&!quiet)alert('No se confirmó la liberación del bloqueo. La próxima carga de esta sesión intentará recuperarlo automáticamente.');
  }
 }
 async function requireImportReady(){if(!firebaseReady||!fsDB)throw Error('Firebase no conectado');if(!closuresReady){const snap=await fsDB.collection(FB.snapshots).get({source:'server'});snap.forEach(acceptClosureDoc);closuresReady=true;purgeClosedLocal()}if(closingBusy)throw Error('Cierre en curso');}
@@ -4181,9 +4428,16 @@ async function checkPublishedBuild(){
   }catch(e){console.warn('Build check',e)}
 }
 
-checkPublishedBuild();
-setInterval(checkPublishedBuild,300000);
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkPublishedBuild()});
+const ofBuildStatus=$('buildStatus');if(ofBuildStatus)ofBuildStatus.textContent=APP_BUILD.split('.')[0];
+if(globalThis.__oriflameReleaseControl){
+  globalThis.__oriflameReleaseControl.major(remote=>{
+    const p=serviPendingState();
+    const hasDraft=Array.from(document.querySelectorAll('textarea,input[type="file"]')).some(el=>el.getClientRects().length&&((el.type==='file'&&el.files?.length)||el.value.trim()));
+    const pending=Object.values(p||{}).some(v=>Array.isArray(v)&&v.length);
+    if(!staleBuildLocked&&!hasDraft&&!pending&&remote.operationalBuild&&buildMajor(remote.operationalBuild)>buildMajor(APP_BUILD)){void lockStaleBuild(remote.operationalBuild);return true}
+    return staleBuildLocked;
+  });
+}
 renderAll();
 window.addEventListener('online',()=>{if(staleBuildLocked)return;setCloudStatus('Firebase: reconectando...','saving');try{fsDB?.enableNetwork?.()}catch(e){};if(!fsDB)initFirebase();else if(firebaseReady)retryOrderStreams()});
 window.addEventListener('offline',()=>{confirmedSessionMonths.clear();deltaConfirmed130=false;tcAbsent113.clear();firebaseServerLive=false;setCloudStatus('Firebase: sin internet','error')});
@@ -4217,6 +4471,14 @@ $('eraseOriflameDateRun').addEventListener('click',()=>withImportLease(async()=>
   status.textContent='Eliminación confirmada: '+done+' pedidos de '+date+'.';toast(status.textContent);setCloudStatus('Firebase: ✓ '+done+' pedidos eliminados');
  }catch(e){status.textContent='Operación interrumpida. Confirmados: '+done+' de '+total+'. '+e.message;throw e;}finally{button.disabled=false;}
 }));
+
+if(globalThis.__oriflameReleaseControl){
+globalThis.__oriflameReleaseControl.guard(()=>(importInProgress||closingBusy||cloudSyncRunning||cloudApplying||deliverySaveBusy118||gestionSaving113||!!activeImportToken113||!!initialOrdersTask130));
+try{if(typeof syncConfigOnly==="function") syncConfigOnly=globalThis.__oriflameReleaseControl.wrap(syncConfigOnly);}catch(e){}
+try{if(typeof commitOps==="function") commitOps=globalThis.__oriflameReleaseControl.wrap(commitOps);}catch(e){}
+try{if(typeof commitImportOps==="function") commitImportOps=globalThis.__oriflameReleaseControl.wrap(commitImportOps);}catch(e){}
+try{if(typeof publishOrderDistribution==="function") publishOrderDistribution=globalThis.__oriflameReleaseControl.wrap(publishOrderDistribution);}catch(e){}
+}
 </script>
 <style>.wa126 .field{margin:9px 0}.wa126 textarea{width:100%;min-height:115px;border:1px solid #b9d7cd;border-radius:8px;padding:10px;resize:vertical;font:inherit;font-size:13px}.wa126 .chips{display:flex;flex-wrap:wrap;gap:5px}.wa126 .chips button{height:26px;padding:0 7px}.wa126 .modal{max-height:92vh;overflow:auto;width:min(620px,94vw)}.wa126 .hint{font-size:11px;color:#64756b;margin:6px 0}.wa126 .preview{background:#e8f5e9;border-radius:9px;padding:12px;white-space:pre-wrap;font-size:13px;overflow-wrap:anywhere}.wa126 .status{font-size:11px;color:#a04412;min-height:15px;margin-top:8px}</style>
 <div class="modal-bg wa126" id="waEditor"><div class="modal"><h3>Plantillas de WhatsApp</h3><div class="field"><label>Plantilla existente</label><select id="waEditSelect"></select></div><div class="field"><label>Nombre de plantilla</label><input id="waName" maxlength="90"></div><div class="field"><label>Insertar campo en la posición del cursor</label><div class="chips" id="waChips"></div></div><div class="field"><label>Mensaje</label><textarea id="waBody" maxlength="2500"></textarea></div><div class="hint">Vista previa · datos ficticios</div><div class="preview" id="waEditorPreview"></div><div class="status" id="waEditorStatus"></div><div class="modal-actions"><button class="btn btn-danger" id="waDelete">Eliminar</button> <button class="btn" id="waEditClose">Cerrar</button> <button class="btn btn-green" id="waSave">Guardar plantilla</button></div></div></div>
@@ -4248,6 +4510,10 @@ function choose(){const t=templates.find(x=>x.id===el('waPick').value),body=t?.b
 window.openWaComposer=async(guide,n,preferredTemplate)=>{current=db.orders[guide];if(!current)return;number=n;const o=current,sd=socioDataForGuide(o),days=slaDays(o);values={nombre:sd.nombre||(!isOffice(o)?o.destinatarioOrigen||o.destinatario:''),codigo:sd.socio||(!isOffice(o)?o.codDistr:''),guia:o.guia,orden:o.numeroOrden,oficina:isOffice(o)?o.destinatarioOrigen||o.destinatario:'',ciudad:o.ciudad,fecha:displayDate(o.fechaGuia),dias:days===null?'':String(days),responsable:o.responsable,direccion:o.direccion,sla:isDelivered(o)?'Entregado':days===null?'':days+'d',distribuidor:o.codDistr,destinatario:o.destinatarioOrigen||o.destinatario,referencia:o.referencia,celular:n,barrio:o.barrio,provincia:canonProv(o.provincia||o.ciudad||''),canal:o.canal,status:o.status||'Pendiente',gestion:o.gestion,entrega:isDelivered(o)?displayDate(effectiveDeliveryDate(o)):'',diasentrega:isDelivered(o)?String(deliveryDaysForOrder(o)??''):'NO ENTREGADO',clasificacion:o.clasificacion};el('waMeta').textContent=[values.nombre||'Socio sin nombre',values.codigo?'Código '+values.codigo:'','Guía '+guide,'+'+n].filter(Boolean).join(' · ');el('waComposer').style.display='flex';el('waComposeStatus').textContent='Cargando plantillas…';options(el('waPick'),[],'Mensaje libre');choose();el('waPick').disabled=true;try{await load();el('waComposeStatus').textContent=''}catch(e){el('waComposeStatus').textContent='No se pudo sincronizar. Se muestran las plantillas disponibles: '+e.message}if(current!==o)return;options(el('waPick'),templates,'Mensaje libre');el('waPick').disabled=false;if(preferredTemplate&&templates.some(t=>t.id===preferredTemplate)){el('waPick').value=preferredTemplate;choose();}else if(preferredTemplate){el('waComposeStatus').textContent='La plantilla asociada ya no existe. Selecciona otra.';}};window.commTemplates=async()=>{await load();return templates.map(t=>({id:t.id,name:t.name}));};
 el('waPick').onchange=choose;el('waMessage').oninput=updatePreview;el('waClose').onclick=()=>{el('waComposer').style.display='none';current=null};el('waCopy').onclick=async()=>{try{await navigator.clipboard.writeText(el('waMessage').value);el('waComposeStatus').textContent='Mensaje copiado.'}catch(e){el('waMessage').select();el('waComposeStatus').textContent='Presiona Ctrl+C para copiar.'}};
 el('waSend').onclick=()=>{const msg=el('waMessage').value.trim(),status=el('waComposeStatus'),btn=el('waSend');if(!msg||tokens(msg).length){status.textContent='Completa el mensaje y los campos pendientes.';return}let available=false;const ready=()=>{available=true};document.addEventListener('oriflame-wa-ready',ready,{once:true});document.dispatchEvent(new CustomEvent('oriflame-wa-ping'));document.removeEventListener('oriflame-wa-ready',ready);if(!available){status.textContent='Extensión no detectada. Instálala o actualiza esta página. Se abrirá WhatsApp con el método habitual.';const w=window.open('https://web.whatsapp.com/send?phone='+encodeURIComponent(number)+'&text='+encodeURIComponent(msg),'ServientregaWhatsApp');if(w){try{w.focus()}catch(e){}}else status.textContent='Permite las ventanas emergentes o instala la extensión.';return}const id=Date.now()+'-'+Math.random().toString(36).slice(2);btn.disabled=true;status.textContent='Abriendo WhatsApp…';let timer;const finish=()=>{clearTimeout(timer);document.removeEventListener('oriflame-wa-result',result);btn.disabled=false};const result=e=>{let r;try{r=JSON.parse(e.detail)}catch(err){return}if(r.id!==id)return;finish();status.textContent=r.ok?(r.reused?'WhatsApp abierto en la pestaña existente.':'WhatsApp abierto.'):'No se pudo abrir WhatsApp: '+(r.error||'Error de extensión');};document.addEventListener('oriflame-wa-result',result);timer=setTimeout(()=>{finish();status.textContent='Sin confirmación de la extensión. Verifica WhatsApp antes de reintentar.'},15000);document.dispatchEvent(new CustomEvent('oriflame-wa-request',{detail:JSON.stringify({id,phone:number,text:msg})}));};
+
+if(globalThis.__oriflameReleaseControl){
+globalThis.__oriflameReleaseControl.guard(()=>(busy));
+}
 })();
 </script>
 <style>
@@ -4285,6 +4551,10 @@ function listRules(){E('commRulesList').innerHTML=rules.map(r=>`<div class="comm
 E('commRulesOpen').onclick=async()=>{E('commRulesModal').style.display='flex';E('commRuleSave').disabled=true;E('commRuleMessage').textContent='Cargando…';try{if(!online())throw Error('Firebase no conectado');const [d,t]=await Promise.all([cref().get({source:'server'}),window.commTemplates()]);rules=Array.isArray(d.data()?.rules)?d.data().rules:defaults;ruleRevision=Number(d.data()?.revision)||0;rulesReady=true;E('commRuleTemplate').replaceChildren(new Option('Selecciona plantilla',''),...t.map(x=>new Option(x.name,x.id)));E('commStatusList').replaceChildren(...[...new Set(Object.values(db.orders).map(o=>o.status).filter(Boolean))].sort().map(v=>new Option(v,v)));resetRule();listRules();E('commRuleSave').disabled=false}catch(e){E('commRuleMessage').textContent=e.message}};
 async function saveRule(removeId){if(ruleBusy||!online()||!rulesReady)return;const status=E('commRuleStatus').value.trim(),name=E('commRuleName').value.trim(),template=E('commRuleTemplate').value;if(!removeId&&(!status||!name||!template)){E('commRuleMessage').textContent='Completa status, motivo y plantilla.';return}if(removeId&&!confirm('¿Eliminar esta regla de comunicación?'))return;ruleBusy=true;E('commRuleSave').disabled=true;try{const id=removeId||editId||('r_'+Date.now()+'_'+Math.random().toString(36).slice(2,7));await fsDB.runTransaction(async tx=>{const d=await tx.get(cref()),x=d.data()||{},rev=Number(x.revision)||0;if(rev!==editingRevision)throw Error('Otro equipo cambió las reglas. Cierra y vuelve a abrir.');let list=(Array.isArray(x.rules)?x.rules:defaults).filter(r=>r.id!==id);if(!removeId){if(list.some(r=>N(r.status)===N(status)))throw Error('Ya existe una regla para ese status.');list.push({id,status,name,template})}tx.set(cref(),guardedData({rules:list,revision:rev+1}),{merge:false})});const d=await cref().get({source:'server'});rules=d.data().rules;ruleRevision=d.data().revision;resetRule();listRules();E('commRuleMessage').textContent='Reglas guardadas y compartidas.';render()}catch(e){E('commRuleMessage').textContent=e.message}finally{ruleBusy=false;E('commRuleSave').disabled=false}}
 E('commRulesList').onclick=e=>{const b=e.target.closest('[data-rule-edit]'),d=e.target.closest('[data-rule-delete]');if(b){const r=rules.find(x=>x.id===b.dataset.ruleEdit);if(r){editId=r.id;editingRevision=ruleRevision;E('commRuleStatus').value=r.status;E('commRuleName').value=r.name;E('commRuleTemplate').value=r.template}}if(d){editingRevision=ruleRevision;saveRule(d.dataset.ruleDelete)}};E('commRuleNew').onclick=resetRule;E('commRuleClose').onclick=()=>{if(!ruleBusy)E('commRulesModal').style.display='none'};E('commRuleSave').onclick=()=>saveRule('');
+
+if(globalThis.__oriflameReleaseControl){
+globalThis.__oriflameReleaseControl.guard(()=>(ruleBusy||noteBusy));
+}
 })();
 </script>
 </body>
