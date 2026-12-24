@@ -18,6 +18,10 @@
 #of-version-notice .ofv-actions{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px}
 #of-version-notice #of-version-later{min-height:44px;padding:10px 12px;border:1px solid #d3e2da;border-radius:9px;background:#fff;color:#41645a;font-size:13px;font-weight:650;cursor:pointer}
 #of-version-notice #of-version-later:hover{background:#f0f7f3}
+/* Destello limitado a la etiqueta SLA de pedidos pendientes de 10 días o más. */
+#ordersTable .sla-tag.sla-blink{animation:servi-sla-pulse 1.8s ease-in-out infinite}
+@keyframes servi-sla-pulse{0%,100%{opacity:1;box-shadow:inset 0 0 0 1px #b91c1c}50%{opacity:.45;box-shadow:inset 0 0 0 1px transparent}}
+@media(prefers-reduced-motion:reduce){#ordersTable .sla-tag.sla-blink{animation:none;box-shadow:inset 0 0 0 1px #b91c1c}}
 </style>
 <script id="of-version-control">
 // Independent static version check. Does not access Firebase.
@@ -273,7 +277,7 @@ button,input,select,textarea{font:inherit}button{cursor:pointer}
 .toolbar{padding:9px 10px;display:grid;grid-template-columns:122px 138px 128px 96px 104px auto minmax(142px,.78fr) auto minmax(122px,.66fr) minmax(185px,1fr) auto;gap:7px;align-items:end;overflow-x:auto;overflow-y:hidden;min-width:1320px}.toolbar>.field{min-width:0}.field label{display:block;font-size:9px;font-weight:850;margin-bottom:4px;color:#50625b;white-space:nowrap}.field input,.field select{height:32px;border:1px solid #b9d7cd;border-radius:9px;background:#fff;padding:0 8px;min-width:0;width:100%;font-size:11px}.field.search input{min-width:0}.toolbar>.btn{height:32px;padding:0 10px;white-space:nowrap;font-size:10px}
 .table-wrap{overflow:auto;max-height:calc(100vh - 210px);border-top:1px solid #eef4f1}
 /* Columnas congeladas de Pedidos */
-#ordersTable th:nth-child(2),#ordersTable td:nth-child(2){position:sticky;left:0;width:92px;min-width:92px;max-width:92px}
+#ordersTable th:nth-child(2),#ordersTable td:nth-child(2){position:sticky;left:45px;width:92px;min-width:92px;max-width:92px}
 #ordersTable th:nth-child(3),#ordersTable td:nth-child(3){position:sticky;left:137px;width:102px;min-width:102px;max-width:102px}
 #ordersTable th:nth-child(4),#ordersTable td:nth-child(4){position:sticky;left:239px;width:92px;min-width:92px;max-width:92px}
 #ordersTable th:nth-child(5),#ordersTable td:nth-child(5){position:sticky;left:331px;width:300px;min-width:300px;max-width:300px}
@@ -3351,7 +3355,7 @@ function slaLevel(o,now=Date.now()){
   if(isDelivered(o))return '';const d=slaDays(o,now);if(d===null)return 'unknown';
   return d<2?'green':d<3?'yellow':d<4?'orange':'red';
 }
-function slaBadge(o){const level=slaLevel(o);if(!level)return '<span class="sla-tag sla-delivered" title="Entregado">✓</span>';if(level==='unknown')return '<span class="sla-tag sla-unknown" title="Sin fecha válida">—</span>';const names={green:'En plazo',yellow:'Por vencer',orange:'Vencido',red:'Crítico'},d=slaDays(o);return `<span class="sla-tag sla-${level}" title="${names[level]} · ${d} días calendario">${d}d</span>`}
+function slaBadge(o){const level=slaLevel(o);if(!level)return '<span class="sla-tag sla-delivered" title="Entregado">✓</span>';if(level==='unknown')return '<span class="sla-tag sla-unknown" title="Sin fecha válida">—</span>';const names={green:'En plazo',yellow:'Por vencer',orange:'Vencido',red:'Crítico'},d=slaDays(o);return `<span class="sla-tag sla-${level}${d>=10?' sla-blink':''}" title="${names[level]} · ${d} días calendario">${d}d</span>`}
 
 function renderSla(){
  const counts={green:0,yellow:0,orange:0,red:0,unknown:0};const now=Date.now();
